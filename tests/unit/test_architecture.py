@@ -121,11 +121,25 @@ def test_benchmark_never_imports_memory():
                 if module == "memory" or module.startswith("memory."):
                     if not (path.name == "runner.py" and module in SEAM_MODULES):
                         offenders.append(f"{path.name} imports {module}")
-                if module in ("sqlite3", "tree_sitter") or module.startswith(
-                    ("tree_sitter", "mcp")
+                if module in ("sqlite3", "neo4j", "tree_sitter") or module.startswith(
+                    ("tree_sitter", "mcp", "neo4j")
                 ):
                     if path.name != "mcp_bridge.py":
                         offenders.append(f"{path.name} imports {module}")
+    assert offenders == []
+
+
+def test_trace_memory_never_imports_neo4j_directly():
+    """CLI package delegates strictly through memory.*; never imports neo4j directly."""
+    import re
+
+    offenders = []
+    for path in (REPO_ROOT / "trace_memory").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for match in re.finditer(r"^\s*(?:from|import)\s+([\w.]+)", text, re.M):
+            module = match.group(1)
+            if module == "neo4j" or module.startswith("neo4j."):
+                offenders.append(f"{path.name} imports {module}")
     assert offenders == []
 
 
@@ -173,7 +187,7 @@ def test_no_unapproved_phase_artifacts_yet():
     hits = []
     for path in SCOPED_FILES:
         text = path.read_text(encoding="utf-8")
-        for token in ("MemoryBackend", "memory.db", "git_change", "transcript/"):
+        for token in ("MemoryBackend", "memory.db", "store.json", "git_change", "transcript/"):
             if token in text:
                 hits.append(f"{path.name}: {token}")
     assert hits == []

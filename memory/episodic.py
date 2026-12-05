@@ -14,10 +14,11 @@ Timestamps are injectable so tests never depend on wall-clock time.
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 from memory import redact as redact_mod
 from memory import store as store_mod
@@ -156,7 +157,7 @@ def validate_event(
 
 
 def record_event(
-    conn: sqlite3.Connection,
+    conn: Any,
     autocommit: bool = True,
     *,
     task_id: str | None = None,
@@ -164,191 +165,300 @@ def record_event(
     project_root: Path | None = None,
     **fields,
 ) -> int:
-    """Validate, persist, and index one event; return its id.
-
-    With a ``source_id`` (the upstream record it was captured from),
-    recording the same source again is a no-op returning the existing id.
-    """
+    """Validate, persist, and index one event; return its id."""
     event = validate_event(**fields)
     if task_id is not None:
         task_library.get_task(conn, task_id)
     if evidence:
         store_mod.ensure_evidence_schema(conn)
     links = task_library.evidence_links(conn, evidence, project_root)
-    started = not conn.in_transaction
-    if started:
-        conn.execute("BEGIN IMMEDIATE")
-    conn.execute("SAVEPOINT record_event")
+    started_batch = False
+    if not conn.in_transaction:
+        conn.begin_batch()
+        started_batch = True
+    use_savepoint = conn.in_batch
+    if use_savepoint:
+        conn.savepoint("record_event")
     try:
         event_id, inserted = _insert_event(conn, event, task_id, links)
     except BaseException:
-        conn.execute("ROLLBACK TO record_event")
-        conn.execute("RELEASE record_event")
-        if started:
+        if use_savepoint:
+            conn.rollback_to("record_event")
+            conn.release_savepoint("record_event")
+        if started_batch:
             conn.rollback()
         raise
-    conn.execute("RELEASE record_event")
-    if autocommit and inserted:
+    if use_savepoint:
+        conn.release_savepoint("record_event")
+    if autocommit and inserted and conn.in_transaction:
         conn.commit()
-    elif started and not inserted:
+    elif started_batch and not inserted:
         conn.rollback()
     return event_id
 
 
 def _insert_event(
-    conn: sqlite3.Connection,
+    conn: Any,
     event: dict,
     task_id: str | None,
     links: list[tuple[int | None, str | None, str | None]],
 ) -> tuple[int, bool]:
-    for old_id in _supersedes_ids(event["payload"]):
-        row = conn.execute("SELECT * FROM events WHERE id = ?", (old_id,)).fetchone()
-        if row is None:
-            raise ValueError(f"supersedes refers to unknown event id {old_id} in this project")
-        if (row["task_id"] if "task_id" in row.keys() else None) != task_id:
+    ws = conn.workspace_id
+    supersedes_ids = _supersedes_ids(event["payload"])
+    for old_id in supersedes_ids:
+        pending = conn.batch_state.events.get(old_id) if conn.batch_state is not None else None
+        if pending is not None:
+            existing_task = pending.get("task_id")
+        else:
+            rows = conn.execute_read(
+                "MATCH (old:Event {uid: $uid}) RETURN old.task_id AS task_id",
+                {"uid": f"{ws}::{old_id}"},
+            )
+            if not rows:
+                raise ValueError(f"supersedes refers to unknown event id {old_id} in this project")
+            existing_task = rows[0].get("task_id")
+        if existing_task != task_id:
             raise ValueError("a replacement and the event it supersedes must have the same task scope")
-    values = (
-        event["type"],
-        event["timestamp"],
-        event["source"],
-        event["repo"],
-        event["commit"],
-        event["file"],
-        event["symbol"],
-        event["payload_text"],
+
+    src = event["source_id"]
+    ws_src = f"{ws}::{src}" if src else None
+    if ws_src is not None:
+        if conn.batch_state is not None and ws_src in conn.batch_state.event_sources:
+            existing_id = conn.batch_state.event_sources[ws_src]
+            existing_task = conn.batch_state.events[existing_id].get("task_id")
+            if task_id is not None and existing_task != task_id:
+                raise ValueError("source ID already belongs to an event with a different task scope")
+            return existing_id, False
+        rows = conn.execute_read(
+            "MATCH (e:Event {ws_source_id: $ws_src}) RETURN e.id AS id, e.task_id AS task_id LIMIT 1",
+            {"ws_src": ws_src},
+        )
+        if rows:
+            if task_id is not None and rows[0].get("task_id") != task_id:
+                raise ValueError("source ID already belongs to an event with a different task scope")
+            return int(rows[0]["id"]), False
+
+    event_id = conn.next_id("event")
+    payload_dict = event["payload"] if isinstance(event["payload"], dict) else {}
+    sym = event["symbol"] or ""
+    fil = event["file"] or ""
+    file_norm = fil.replace("\\", "/") if fil else None
+    status = payload_dict.get("status")
+    payload_kind = payload_dict.get("kind")
+    failed_checks = payload_dict.get("failed_checks")
+    has_failed_checks = bool(
+        event["source"] == "capture"
+        and payload_kind == "test_outcome"
+        and isinstance(failed_checks, list)
+        and len(failed_checks) > 0
     )
-    columns = "type, timestamp, source, repo, commit_sha, file, symbol, payload"
+    aliases = store_mod._identifier_aliases(event["type"], sym, fil, event["payload_text"])
+    word_splits = store_mod._snake_splits(event["type"], sym, fil, event["payload_text"])
+
+    if conn.batch_state is not None:
+        conn.batch_state.events[event_id] = {
+            "id": event_id,
+            "task_id": task_id,
+            "supersedes": [o for o in supersedes_ids if o != event_id],
+        }
+        if ws_src is not None:
+            conn.batch_state.event_sources[ws_src] = event_id
+
+    evt_uid = f"{ws}::{event_id}"
+    conn.execute_write(
+        "CREATE (e:Event {"
+        "uid: $uid, workspace_id: $ws, id: $id, type: $type, timestamp: $timestamp, "
+        "source: $source, repo: $repo, commit_sha: $commit_sha, file: $file, file_norm: $file_norm, "
+        "symbol: $symbol, payload: $payload, payload_text: $payload_text, aliases: $aliases, "
+        "word_splits: $word_splits, source_id: $source_id, ws_source_id: $ws_source_id, "
+        "task_id: $task_id, status: $status, payload_kind: $payload_kind, "
+        "has_failed_checks: $has_failed_checks})",
+        {
+            "uid": evt_uid,
+            "ws": ws,
+            "id": event_id,
+            "type": event["type"],
+            "timestamp": event["timestamp"],
+            "source": event["source"],
+            "repo": event["repo"],
+            "commit_sha": event["commit"],
+            "file": event["file"],
+            "file_norm": file_norm,
+            "symbol": event["symbol"],
+            "payload": event["payload_text"],
+            "payload_text": event["payload_text"],
+            "aliases": aliases,
+            "word_splits": word_splits,
+            "source_id": src,
+            "ws_source_id": ws_src,
+            "task_id": task_id,
+            "status": status if isinstance(status, str) else None,
+            "payload_kind": payload_kind if isinstance(payload_kind, str) else None,
+            "has_failed_checks": has_failed_checks,
+        },
+    )
     if task_id is not None:
-        columns += ", task_id"
-        values += (task_id,)
-    placeholders = ", ".join("?" for _ in values)
-    if event["source_id"] is None:
-        # Plain insert: also works on databases not yet migrated.
-        cursor = conn.execute(f"INSERT INTO events ({columns}) VALUES ({placeholders})", values)
-    else:
-        cursor = conn.execute(
-            f"INSERT INTO events ({columns}, source_id) VALUES ({placeholders}, ?)"
-            " ON CONFLICT(source_id) WHERE source_id IS NOT NULL AND source_id <> '' DO NOTHING",
-            (*values, event["source_id"]),
+        conn.execute_write(
+            "MATCH (e:Event {uid: $e_uid}), (t:Task {uid: $t_uid}) CREATE (e)-[:IN_TASK]->(t)",
+            {"e_uid": evt_uid, "t_uid": f"{ws}::{task_id}"},
         )
-    if cursor.rowcount == 0:
-        row = conn.execute(
-            "SELECT * FROM events WHERE source_id = ?", (event["source_id"],)
-        ).fetchone()
-        if task_id is not None and row["task_id"] != task_id:
-            raise ValueError("source ID already belongs to an event with a different task scope")
-        return row["id"], False
-    event_id = cursor.lastrowid
-    store_mod.index_memory_text(
-        conn, "events_fts", "type, symbol, file, payload_text",
-        (
-            event_id,
-            event["type"],
-            event["symbol"] or "",
-            event["file"] or "",
-            event["payload_text"],
-        ), aliases=store_mod.has_search_aliases(conn, "events_fts"),
-    )
+    sup_pairs = [{"old_uid": f"{ws}::{old_id}"} for old_id in supersedes_ids if old_id != event_id]
+    if sup_pairs:
+        conn.execute_write(
+            "UNWIND $rows AS row MATCH (n:Event {uid: $e_uid}), (o:Event {uid: row.old_uid}) "
+            "CREATE (n)-[:SUPERSEDES]->(o)",
+            {"e_uid": evt_uid, "rows": sup_pairs},
+        )
     if links:
-        conn.executemany(
-            "INSERT INTO event_evidence (event_id, transcript_id, git_commit, git_path) VALUES (?, ?, ?, ?)",
-            [(event_id, *link) for link in links],
+        evd_rows = []
+        tx_rows = []
+        for idx, (tid, gcommit, gpath) in enumerate(links):
+            ref = f"ev_{uuid4().hex}"
+            evd_uid = f"{ws}::{ref}"
+            evd_rows.append({
+                "uid": evd_uid,
+                "reference": ref,
+                "event_id": event_id,
+                "transcript_id": tid,
+                "git_commit": gcommit,
+                "git_path": gpath,
+                "seq": idx,
+            })
+            if tid is not None:
+                tx_rows.append({"evd_uid": evd_uid, "msg_uid": f"{ws}::{tid}"})
+        conn.execute_write(
+            "UNWIND $rows AS row MATCH (e:Event {uid: $e_uid}) "
+            "CREATE (ev:Evidence {uid: row.uid, workspace_id: $ws, reference: row.reference, "
+            "event_id: row.event_id, transcript_id: row.transcript_id, git_commit: row.git_commit, "
+            "git_path: row.git_path, seq: row.seq}) "
+            "CREATE (e)-[:HAS_EVIDENCE]->(ev)",
+            {"ws": ws, "e_uid": evt_uid, "rows": evd_rows},
         )
+        if tx_rows:
+            conn.execute_write(
+                "UNWIND $rows AS row MATCH (ev:Evidence {uid: row.evd_uid}), (m:TranscriptMessage {uid: row.msg_uid}) "
+                "CREATE (ev)-[:ABOUT_TRANSCRIPT]->(m)",
+                {"rows": tx_rows},
+            )
     return event_id, True
 
 
-def superseded_map(conn: sqlite3.Connection, task_id: str | None = None) -> dict[int, int]:
+def superseded_map(conn: Any, task_id: str | None = None) -> dict[int, int]:
     """Map each superseded event id to the newest event that supersedes it."""
-    result: dict[int, int] = {}
-    scope = " AND task_id = ?" if task_id is not None else ""
-    rows = conn.execute(
-        f"SELECT id, payload FROM events WHERE payload LIKE '%\"supersedes\"%'{scope} ORDER BY id",
-        (task_id,) if task_id is not None else (),
+    ws = conn.workspace_id
+    params: dict[str, Any] = {"ws": ws}
+    scope = ""
+    if task_id is not None:
+        scope = " WHERE newer.task_id = $task_id"
+        params["task_id"] = task_id
+    rows = conn.execute_read(
+        f"MATCH (newer:Event {{workspace_id: $ws}})-[:SUPERSEDES]->(old:Event {{workspace_id: $ws}}){scope} "
+        "RETURN old.id AS old_id, newer.id AS new_id ORDER BY newer.id",
+        params,
     )
-    for event_id, payload in rows:
-        try:
-            ids = _supersedes_ids(json.loads(payload))
-        except (ValueError, TypeError):
-            continue
-        for old_id in ids:
-            if old_id != event_id:
-                result[old_id] = event_id
+    result: dict[int, int] = {}
+    for row in rows:
+        old_id, new_id = int(row["old_id"]), int(row["new_id"])
+        if old_id != new_id:
+            result[old_id] = new_id
+    if conn.batch_state is not None:
+        for evt in conn.batch_state.events.values():
+            if task_id is not None and evt.get("task_id") != task_id:
+                continue
+            for old_id in evt.get("supersedes") or ():
+                if old_id != evt["id"]:
+                    result[int(old_id)] = int(evt["id"])
     return result
 
 
-def _evidence_by_event(conn: sqlite3.Connection, rows: list[sqlite3.Row], limit_per_event: int | None = None) -> dict[int, list[dict]]:
-    if not rows or "task_id" not in rows[0].keys():
+def _evidence_by_event(conn: Any, rows: list[dict[str, Any]], limit_per_event: int | None = None) -> dict[int, list[dict]]:
+    if not rows:
         return {}
-    placeholders = ", ".join("?" for _ in rows)
-    reference = "reference" if store_mod.has_evidence_schema(conn) else "NULL"
-    query = (f"SELECT event_id, transcript_id, git_commit, git_path, {reference} AS ref, id FROM event_evidence"
-             f" WHERE event_id IN ({placeholders})")
-    params = tuple(row["id"] for row in rows)
-    if limit_per_event is None:
-        links = conn.execute(f"SELECT event_id, transcript_id, git_commit, git_path, ref FROM ({query}) ORDER BY id", params)
-    else:
-        links = conn.execute(f"""
-            SELECT event_id, transcript_id, git_commit, git_path, ref FROM (
-                SELECT *, row_number() OVER (PARTITION BY event_id ORDER BY id) AS rank FROM ({query})
-            ) WHERE rank <= ? ORDER BY id
-        """, (*params, limit_per_event))
+    ws = conn.workspace_id
+    has_ref = store_mod.has_evidence_schema(conn)
+    links = conn.execute_read(
+        "MATCH (e:Event {workspace_id: $ws})-[:HAS_EVIDENCE]->(ev:Evidence {workspace_id: $ws}) "
+        "WHERE e.id IN $ids "
+        "RETURN ev.event_id AS event_id, ev.transcript_id AS transcript_id, "
+        "ev.git_commit AS git_commit, ev.git_path AS git_path, ev.reference AS ref "
+        "ORDER BY ev.event_id, coalesce(ev.seq, 0), ev.uid",
+        {"ws": ws, "ids": [int(row["id"]) for row in rows]},
+    )
     result: dict[int, list[dict]] = {}
-    for event_id, transcript_id, git_commit, git_path, ref in links:
+    for row in links:
+        event_id = int(row["event_id"])
+        bucket = result.setdefault(event_id, [])
+        if limit_per_event is not None and len(bucket) >= limit_per_event:
+            continue
         link = (
-            {"type": "transcript", "message_id": transcript_id} if transcript_id is not None else
-            {"type": "git", "commit": git_commit, "path": git_path}
+            {"type": "transcript", "message_id": int(row["transcript_id"])}
+            if row["transcript_id"] is not None
+            else {"type": "git", "commit": row["git_commit"], "path": row["git_path"]}
         )
-        link["reference"] = ref
-        result.setdefault(event_id, []).append(link)
+        link["reference"] = row["ref"] if has_ref else None
+        bucket.append(link)
     return result
 
 
-def _row_to_event(row: sqlite3.Row, superseded: dict[int, int], evidence: dict[int, list[dict]]) -> Event:
-    links = evidence.get(row["id"], [])
+def _row_to_event(row: dict[str, Any], superseded: dict[int, int], evidence: dict[int, list[dict]]) -> Event:
+    event_id = int(row["id"])
+    links = evidence.get(event_id, [])
     return Event(
-        id=row["id"],
+        id=event_id,
         type=row["type"],
         timestamp=row["timestamp"],
         source=row["source"],
         repo=row["repo"],
-        commit=row["commit_sha"],
-        file=row["file"],
-        symbol=row["symbol"],
+        commit=row.get("commit_sha"),
+        file=row.get("file"),
+        symbol=row.get("symbol"),
         payload=json.loads(row["payload"]),
-        superseded_by=superseded.get(row["id"]),
-        task_id=row["task_id"] if "task_id" in row.keys() else None,
+        superseded_by=superseded.get(event_id),
+        task_id=row.get("task_id"),
         evidence=[{k: v for k, v in link.items() if k != "reference"} for link in links],
         evidence_refs=[link["reference"] for link in links if link["reference"]],
-        search_tier=row["search_tier"] if "search_tier" in row.keys() else 0,
+        search_tier=int(row.get("search_tier") or 0),
     )
 
 
-def code_file_history(conn: sqlite3.Connection) -> dict[str, list[Event]]:
+def code_file_history(conn: Any) -> dict[str, list[Event]]:
     """Bounded export of records explicitly attached to indexed paths."""
-    rows = conn.execute("""
-        WITH attached AS (
-            SELECT f.file AS path, e.id FROM events e
-            JOIN indexed_code_files f ON f.file = replace(e.file, char(92), '/')
+    ws = conn.workspace_id
+    pairs = conn.execute_read(
+        """
+        CALL {
+            MATCH (f:IndexedFile {workspace_id: $ws}), (e:Event {workspace_id: $ws})
+            WHERE e.file_norm = f.file
+            RETURN f.file AS attached_path, e AS event
             UNION
-            SELECT f.file, g.event_id FROM event_evidence g
-            JOIN indexed_code_files f ON f.file = g.git_path
-        ), ranked AS (
-            SELECT path, id, row_number() OVER (PARTITION BY path ORDER BY id DESC) AS rank
-            FROM attached
-        )
-        SELECT e.*, r.path AS attached_path FROM ranked r JOIN events e ON e.id = r.id
-        WHERE r.rank <= 6 ORDER BY r.rank, r.path, e.id DESC LIMIT 800
-    """).fetchall()
-    superseded = superseded_map(conn, None) if rows else {}
-    links = _evidence_by_event(conn, rows)
+            MATCH (f:IndexedFile {workspace_id: $ws}),
+                  (e:Event {workspace_id: $ws})-[:HAS_EVIDENCE]->(ev:Evidence {workspace_id: $ws})
+            WHERE ev.git_path = f.file
+            RETURN f.file AS attached_path, e AS event
+        }
+        WITH attached_path, event
+        ORDER BY attached_path, event.id DESC
+        WITH attached_path, collect(event)[0..6] AS top_events
+        UNWIND range(0, size(top_events) - 1) AS rank
+        WITH attached_path, top_events[rank] AS e, rank
+        ORDER BY rank ASC, attached_path ASC, e.id DESC
+        LIMIT 800
+        RETURN attached_path, e.id AS id, e.type AS type, e.timestamp AS timestamp,
+               e.source AS source, e.repo AS repo, e.commit_sha AS commit_sha,
+               e.file AS file, e.symbol AS symbol, e.payload AS payload, e.task_id AS task_id
+        """,
+        {"ws": ws},
+    )
+    superseded = superseded_map(conn, None) if pairs else {}
+    links = _evidence_by_event(conn, pairs)
     result: dict[str, list[Event]] = {}
-    for row in rows:
+    for row in pairs:
         result.setdefault(row["attached_path"], []).append(_row_to_event(row, superseded, links))
     return result
 
 
 def search_events(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     type: str | None = None,
     query: str | None = None,
@@ -366,69 +476,78 @@ def search_events(
     natural: bool = False,
     active_only: bool = False,
 ) -> list[Event]:
-    """Narrow bounded retrieval.
-
-    Without a text query results are insertion-ordered. With one, the best
-    match comes first and newer events break ties. Query terms match
-    literally; an unusable query raises store.SearchQueryError.
-    """
-    clauses: list[str] = []
-    params: list = []
+    """Narrow bounded retrieval."""
+    ws = conn.workspace_id
+    clauses: list[str] = ["node.workspace_id = $ws"]
+    params: dict[str, Any] = {"ws": ws}
     if ids is not None:
         if not ids:
             return []
-        clauses.append("e.id IN (SELECT value FROM json_each(?))")
-        params.append(json.dumps(ids[:store_mod.MAX_LIMIT]))
+        clauses.append("node.id IN $ids")
+        params["ids"] = [int(i) for i in ids[:store_mod.MAX_LIMIT]]
     if decision_only:
-        clauses.append("(e.type='decision' OR json_extract(e.payload, '$.status')='verified')")
+        clauses.append("(node.type = 'decision' OR node.status = 'verified')")
     if captured_failure_only:
-        clauses.append("(e.source='capture' AND CASE WHEN json_valid(e.payload) THEN "
-                       "json_extract(e.payload, '$.kind')='test_outcome' AND "
-                       "json_array_length(e.payload, '$.failed_checks') > 0 ELSE 0 END)")
+        clauses.append("coalesce(node.has_failed_checks, false)")
     if task_id is not None:
         task_library.get_task(conn, task_id)
-        clauses.append("e.task_id = ?")
-        params.append(task_id)
+        clauses.append("node.task_id = $task_id")
+        params["task_id"] = task_id
     elif unassigned_only and store_mod.has_task_schema(conn):
-        clauses.append("e.task_id IS NULL")
+        clauses.append("node.task_id IS NULL")
     superseded = superseded_map(conn, task_id)
     if active_only:
-        clauses.append("e.id NOT IN (SELECT value FROM json_each(?)) AND e.source <> 'capture'")
-        params.append(json.dumps(list(superseded)))
+        clauses.append("NOT node.id IN $superseded_ids AND node.source <> 'capture'")
+        params["superseded_ids"] = list(superseded)
     if type is not None:
         if type not in EVENT_TYPES:
             raise ValueError(f"unknown event type filter {type!r}")
-        clauses.append("e.type = ?")
-        params.append(type)
-    for column, value in (
-        ("symbol", symbol),
-        ("commit_sha", commit),
-    ):
-        if value is not None:
-            clauses.append(f"e.{column} = ?")
-            params.append(value)
+        clauses.append("node.type = $type")
+        params["type"] = type
+    if symbol is not None:
+        clauses.append("node.symbol = $symbol")
+        params["symbol"] = symbol
+    if commit is not None:
+        clauses.append("node.commit_sha = $commit")
+        params["commit"] = commit
     if file is not None:
-        clauses.append("replace(e.file, char(92), '/') = ?" if normalize_file else "e.file = ?")
-        params.append(file.replace("\\", "/") if normalize_file else file)
-    join = ""
-    tier, ranking = "0", ()
-    order = "e.id DESC" if newest_first else "e.id"
+        if normalize_file:
+            clauses.append("node.file_norm = $file")
+            params["file"] = file.replace("\\", "/")
+        else:
+            clauses.append("node.file = $file")
+            params["file"] = file
+
+    bounded_limit = store_mod.clamp_limit(limit)
+    where_expr = " AND ".join(clauses)
+    return_cols = (
+        "node.id AS id, node.type AS type, node.timestamp AS timestamp, node.source AS source, "
+        "node.repo AS repo, node.commit_sha AS commit_sha, node.file AS file, node.symbol AS symbol, "
+        "node.payload AS payload, node.task_id AS task_id"
+    )
     if query is not None and query.strip():
-        join = " JOIN events_fts ON events_fts.rowid = e.id"
-        clauses.append("events_fts MATCH ?")
-        match, tier, ranking = store_mod.fts_search(
-            query, "events_fts", natural=natural, aliases=store_mod.search_aliases(conn, "events_fts", natural=natural),
+        plan = store_mod.fts_search(
+            query,
+            "events_fts",
+            natural=natural,
+            aliases=store_mod.search_aliases(conn, "events_fts", natural=natural),
         )
-        params.append(match)
-        order = "search_tier, bm25(events_fts), e.id DESC"
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    try:
-        rows = conn.execute(
-            f"SELECT e.*, {tier} AS search_tier"
-            f" FROM events e{join} {where} ORDER BY {order} LIMIT ?",
-            (*ranking, *params, store_mod.clamp_limit(limit)),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        raise store_mod.SearchQueryError(f"event search failed: {exc}") from exc
+        rows = store_mod.query_fulltext_nodes(
+            conn,
+            plan,
+            where_clause=where_expr,
+            return_clause=return_cols,
+            params=params,
+            limit=bounded_limit,
+            extra_order_by="node.id DESC",
+        )
+    else:
+        order = "node.id DESC" if newest_first else "node.id ASC"
+        params["limit"] = bounded_limit
+        rows = conn.execute_read(
+            f"MATCH (node:Event {{workspace_id: $ws}}) WHERE {where_expr} "
+            f"RETURN {return_cols}, 0 AS search_tier ORDER BY {order} LIMIT $limit",
+            params,
+        )
     evidence = _evidence_by_event(conn, rows)
     return [_row_to_event(row, superseded, evidence) for row in rows]

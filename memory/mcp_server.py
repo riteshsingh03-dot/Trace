@@ -6,7 +6,7 @@ state. Errors (missing DB/repo, invalid events, bad args) are raised to the
 client, never swallowed.
 
 Usage:
-    python -m memory.mcp_server --db <workspace>/.agent-memory/memory.db
+    python -m memory.mcp_server --db <workspace>/.agent-memory/store.json
         [--root <workspace>] [--repo <git repo for get_git_history>]
 """
 
@@ -18,7 +18,6 @@ import asyncio
 from functools import wraps
 from inspect import signature
 import os
-import sqlite3
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -66,12 +65,10 @@ def _user_errors(function):
 
         try:
             return function(*args, **kwargs)
-        except (ValueError, TraceUserError) as exc:
+        except store_mod.StoreBusyError as exc:
+            raise ToolError("TRACE memory is busy. Retry the request after the current write finishes.") from exc
+        except (ValueError, TraceUserError, store_mod.StoreError) as exc:
             raise ToolError(redact_mod.redact_text(str(exc))) from exc
-        except sqlite3.OperationalError as exc:
-            if (getattr(exc, "sqlite_errorcode", 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                raise ToolError("TRACE memory is busy. Retry the request after the current write finishes.") from exc
-            raise
     return call
 
 # Tool schemas are resent on every model request. In 80 measured OpenCode runs
@@ -92,7 +89,7 @@ def _project_root() -> Path | None:
         return _ROOT_PATH
     if _DB_PATH is None:
         return None
-    # DB is at <project>/.agent-memory/memory.db
+    # Store manifest is at <project>/.agent-memory/store.json
     return _DB_PATH.parent.parent
 
 
@@ -100,7 +97,7 @@ def _ensure_structural_fresh() -> None:
     """Ensure structural memory is fresh before structural queries."""
     root = _project_root()
     if (root is not None and root.exists() and _DB_PATH is not None
-            and _DB_PATH.resolve() == (root / ".agent-memory" / "memory.db").resolve()):
+            and _DB_PATH.resolve() == (root / store_mod.MEMORY_DIRNAME / store_mod.STORE_FILENAME).resolve()):
         from memory import structural as structural_mod
         structural_mod.ensure_structural_memory(root)
 
@@ -117,11 +114,11 @@ def _check_integration() -> None:
             raise ToolError("TRACE integration is disabled or its memory is unavailable")
 
 
-def _connect(*, refresh: bool = True) -> sqlite3.Connection:
+def _connect(*, refresh: bool = True) -> store_mod.StoreHandle:
     _check_integration()
-    if _DB_PATH is None or not _DB_PATH.exists():
+    if _DB_PATH is None or not _DB_PATH.is_file():
         raise ToolError(
-            "structural database not found; index the workspace first"
+            "structural store not found; index the workspace first"
             " (memory.structural.index_workspace)"
         )
     from trace_memory.project import TraceUserError
@@ -159,7 +156,6 @@ def find_callers(name: str, limit: int = 10, offset: int = 0, detailed: bool = F
     In detailed results, include_unresolved=true also lists unconfirmed name matches.
     """
     with closing(_connect()) as conn:
-        conn.execute("BEGIN")
         page = redact_mod.redact_value(entity_graph.callers(
             conn, name, limit, offset, include_unresolved=detailed and include_unresolved,
         ))
@@ -190,7 +186,6 @@ def find_change_impact(target: str, depth: int = 2, limit: int = 10) -> dict:
     If the target is ambiguous, retry with a candidate node ID.
     """
     with closing(_connect()) as conn:
-        conn.execute("BEGIN")
         return redact_mod.redact_value(change_impact.query(conn, target, depth, limit))
 
 

@@ -7,6 +7,7 @@ import pytest
 
 from agent.tools import build_core_tools, call_tool
 from benchmark.mcp_bridge import MCPBridgeError, MCPBridgeSession
+from memory import store as store_mod
 from memory import structural as structural_mod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -30,7 +31,7 @@ MEMORY_TOOL_NAMES = {
 @pytest.fixture()
 def indexed_db(tmp_path, seeded_fixture):
     fixture_dir, _head = seeded_fixture
-    db_path = tmp_path / ".agent-memory" / "memory.db"
+    db_path = tmp_path / ".agent-memory" / "store.json"
     structural_mod.index_workspace(fixture_dir, db_path)
     return db_path, fixture_dir
 
@@ -51,7 +52,7 @@ def _command(db_path: Path, root: Path) -> list[str]:
 
 def test_bridge_start_call_close(indexed_db):
     db_path, fixture_dir = indexed_db
-    bridge = MCPBridgeSession(_command(db_path, fixture_dir), cwd=str(REPO_ROOT))
+    bridge = MCPBridgeSession(_command(db_path, fixture_dir), cwd=str(REPO_ROOT), env=store_mod.mcp_environment())
     try:
         bridge.start()
         assert set(bridge.tool_names()) == MEMORY_TOOL_NAMES
@@ -87,7 +88,7 @@ def test_bridge_bad_command_fails_loudly(tmp_path):
 
 def test_bridge_unknown_tool_raises(indexed_db):
     db_path, fixture_dir = indexed_db
-    bridge = MCPBridgeSession(_command(db_path, fixture_dir), cwd=str(REPO_ROOT))
+    bridge = MCPBridgeSession(_command(db_path, fixture_dir), cwd=str(REPO_ROOT), env=store_mod.mcp_environment())
     try:
         bridge.start()
         with pytest.raises(MCPBridgeError, match="mcp tool error"):
@@ -103,7 +104,7 @@ def test_tool_parity_core_identical_memory_additive(tmp_path, indexed_db):
     assert core_a == core_b
     assert set(core_a) == {"read_file", "write_file", "done"}
     db_path, fixture_dir = indexed_db
-    bridge = MCPBridgeSession(_command(db_path, fixture_dir), cwd=str(REPO_ROOT))
+    bridge = MCPBridgeSession(_command(db_path, fixture_dir), cwd=str(REPO_ROOT), env=store_mod.mcp_environment())
     try:
         bridge.start()
         memory_names = set(bridge.tool_names())

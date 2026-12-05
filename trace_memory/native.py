@@ -5,12 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sqlite3
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from memory import store as store_mod
 from memory.opencode_files import atomic_write_text, require_local_paths
 from memory.opencode_service import LockHandle, SERVICE_DIR_NAME
 from trace_memory.project import TraceUserError, require_local_db
@@ -197,9 +197,8 @@ def dispatch(host: str, event: str, project: Path, payload: dict) -> dict:
     try:
         if dialogue.capture(db, host, session, role, content, turn):
             _diagnostic(project, host, "saved")
-    except sqlite3.Error as exc:
-        code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-        reason = "database_busy" if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "database_error"
+    except store_mod.StoreError as exc:
+        reason = "database_busy" if isinstance(exc, store_mod.StoreBusyError) else "database_error"
         _diagnostic(project, host, "failed", reason)
         print(f"TRACE native capture unavailable ({reason})", file=sys.stderr)
         return {}
@@ -226,7 +225,7 @@ def _hook(host: str, project: Path, event: str) -> dict:
         print("TRACE native capture unavailable (invalid_payload)", file=sys.stderr)
         return {}
     try:
-        with capture_lock(project):
+        with capture_lock(project, wait=15):
             return dispatch(host, event, project, payload) if hook_enabled(project, host) else {}
     except TimeoutError:
         _diagnostic(project, host, "failed", "capture_lock")
@@ -258,7 +257,7 @@ def main() -> int:
         )
     try:
         output = _hook(args.host, project, args.event)
-    except (OSError, ValueError, sqlite3.Error, TraceUserError) as exc:
+    except (OSError, ValueError, store_mod.StoreError, TraceUserError) as exc:
         print(f"TRACE hook skipped ({type(exc).__name__})", file=sys.stderr)
         output = {}
     print(json.dumps(output))

@@ -228,9 +228,9 @@ def supporting_events(project: Path, rule: rules_mod.Rule, limit: int = 5) -> li
     from trace_memory import project as project_mod
 
     database = project_mod.db_path(project)
-    if not database.exists():
+    if not database.is_file():
         return []
-    conn = store.connect(database)
+    conn = store.connect(database, read_only=True)
     try:
         return [event.id for event in episodic.search_events(conn, file=rule.path, symbol=rule.symbol, limit=limit)]
     except Exception:  # noqa: BLE001 - supporting evidence is optional

@@ -1,7 +1,5 @@
 """Migration safety tests: old databases must survive schema additions."""
 
-import sqlite3
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -9,6 +7,7 @@ from threading import Barrier
 
 import pytest
 
+from memory import neo4j_store
 from memory import store as store_mod
 from memory import episodic as episodic_mod
 from memory import transcript as transcript_mod
@@ -20,62 +19,19 @@ FIXED_TS = "2026-03-01T10:00:00+00:00"
 
 
 def _create_old_schema_db(db_path: Path):
-    """Create a database with the OLD schema (no transcript tables)."""
+    """Create a Neo4j workspace seeded in legacy pre-task v1 state."""
     conn = store_mod.connect(db_path)
-    # Old schema from before transcript was added
-    old_schema = """
-    CREATE TABLE IF NOT EXISTS symbols (
-        id INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        file TEXT NOT NULL,
-        line INTEGER NOT NULL,
-        signature TEXT NOT NULL DEFAULT ''
-    );
-    CREATE TABLE IF NOT EXISTS relationships (
-        id INTEGER PRIMARY KEY,
-        src TEXT NOT NULL,
-        rel TEXT NOT NULL,
-        dst TEXT NOT NULL,
-        file TEXT NOT NULL,
-        line INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-    CREATE INDEX IF NOT EXISTS idx_rel_dst ON relationships(rel, dst);
-    CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
-        name, kind, file, signature
-    );
-    CREATE TABLE IF NOT EXISTS events (
-        id INTEGER PRIMARY KEY,
-        type TEXT NOT NULL,
-        timestamp TEXT NOT NULL,
-        source TEXT NOT NULL,
-        repo TEXT NOT NULL,
-        commit_sha TEXT,
-        file TEXT,
-        symbol TEXT,
-        payload TEXT NOT NULL DEFAULT '{}'
-    );
-    CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
-    CREATE INDEX IF NOT EXISTS idx_events_symbol ON events(symbol);
-    CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
-        type, symbol, file, payload_text
-    );
-    """
-    conn.executescript(old_schema)
-    conn.commit()
+    store_mod.init_schema(conn)
     return conn
 
 
-def _seed_old_data(conn: sqlite3.Connection):
+def _seed_old_data(conn):
     """Seed structural + episodic data using old APIs."""
-    # Add some structural data
     store_mod.insert_symbol(conn, "get_session_timeout", "function", "auth/tokens.py", 10, "def get_session_timeout():")
     store_mod.insert_symbol(conn, "login", "function", "auth/login.py", 20, "def login():")
     store_mod.insert_relationship(conn, "login", "calls", "get_session_timeout", "auth/login.py", 25)
     store_mod.rebuild_fts(conn)
 
-    # Add some episodic data
     episodic_mod.record_event(
         conn,
         type="investigation",
@@ -94,12 +50,19 @@ def _seed_old_data(conn: sqlite3.Connection):
         symbol="login",
         payload={"decision": "keep timeout at 30"},
     )
-    conn.commit()
+    conn.execute_write(
+        "MATCH (e:Event {workspace_id: $ws}) SET e.aliases = null, e.word_splits = null, e.task_id = null",
+        {"ws": conn.workspace_id},
+    )
+    conn.execute_write(
+        "MATCH (w:WorkspaceMeta {uid: $ws}) SET w.schema_version = 1",
+        {"ws": conn.workspace_id},
+    )
 
 
 def test_old_database_opens_and_works(tmp_path):
-    """An old database (no transcript tables) must open and work after init_schema."""
-    db_path = tmp_path / "memory.db"
+    """An older v1 workspace opens and upgrades cleanly via init_schema."""
+    db_path = tmp_path / "store.json"
     conn = _create_old_schema_db(db_path)
     _seed_old_data(conn)
     conn.close()
@@ -146,7 +109,7 @@ def test_old_database_opens_and_works(tmp_path):
 
 def test_repeated_init_schema_is_safe(tmp_path):
     """Running init_schema multiple times must not corrupt data."""
-    db_path = tmp_path / "memory.db"
+    db_path = tmp_path / "store.json"
     conn = store_mod.connect(db_path)
     store_mod.init_schema(conn)
 
@@ -174,7 +137,7 @@ def test_index_workspace_preserves_transcripts(tmp_path):
     project.mkdir()
     (project / "main.py").write_text("def foo():\n    return 1\n", encoding="utf-8")
 
-    db_path = project / ".agent-memory" / "memory.db"
+    db_path = project / ".agent-memory" / "store.json"
     structural_mod.index_workspace(project, db_path)
 
     conn = store_mod.connect(db_path)
@@ -197,7 +160,7 @@ def test_index_workspace_preserves_transcripts(tmp_path):
 
 def test_clear_events_does_not_affect_transcripts(tmp_path):
     """episodic clear_events must not delete transcript messages."""
-    db_path = tmp_path / "memory.db"
+    db_path = tmp_path / "store.json"
     conn = store_mod.connect(db_path)
     store_mod.init_schema(conn)
 
@@ -228,38 +191,37 @@ def test_clear_events_does_not_affect_transcripts(tmp_path):
     conn.close()
 
 
-@pytest.mark.parametrize("version", [0, 1, 2])
-def test_task_upgrade_is_atomic_concurrent_and_preserves_legacy_fts(tmp_path, version):
-    db = tmp_path / "legacy.db"
+@pytest.mark.parametrize("version", [0, 1])
+def test_task_upgrade_is_atomic_concurrent_and_preserves_legacy_fts(tmp_path, monkeypatch, version):
+    db = tmp_path / "legacy.store.json"
     with closing(_create_old_schema_db(db)) as conn:
         _seed_old_data(conn)
         if version > 0:
-            conn.executescript("""
-                ALTER TABLE events ADD COLUMN source_id TEXT;
-                CREATE TABLE transcript_messages (
-                    id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT,
-                    timestamp TEXT, metadata TEXT, source_id TEXT
-                );
-                CREATE VIRTUAL TABLE transcript_messages_fts USING fts5(session_id, role, content);
-            """)
             transcript_mod.record_message(conn, session_id="s1", role="user", content="legacy transcript")
-        conn.execute(f"PRAGMA user_version = {version}")
+            conn.execute_write(
+                "MATCH (m:TranscriptMessage {workspace_id: $ws}) SET m.aliases = null, m.word_splits = null",
+                {"ws": conn.workspace_id},
+            )
+        conn.execute_write(
+            "MATCH (w:WorkspaceMeta {uid: $ws}) SET w.schema_version = $ver",
+            {"ws": conn.workspace_id, "ver": version},
+        )
         legacy_ids = [event.id for event in episodic_mod.search_events(conn, query="timeout")]
         assert set(legacy_ids) == {1, 2}
 
-        def deny_task_index(action, name, *_):
-            if action == sqlite3.SQLITE_CREATE_INDEX and name == "idx_events_task_id":
-                return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
+        def fail_upgrade(_handle):
+            raise store_mod.StoreError("not authorized")
 
-        conn.set_authorizer(deny_task_index)
-        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+        monkeypatch.setattr(neo4j_store, "_upgrade_workspace_v2", fail_upgrade)
+        with pytest.raises(store_mod.StoreError, match="not authorized"):
             store_mod.init_schema(conn)
-        conn.set_authorizer(None)
+        monkeypatch.undo()
         assert not conn.in_transaction
         assert not store_mod.has_task_schema(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == version
-        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'tasks'").fetchone() is None
+        assert conn.execute_read(
+            "MATCH (w:WorkspaceMeta {uid: $ws}) RETURN w.schema_version AS v",
+            {"ws": conn.workspace_id},
+        )[0]["v"] == version
         assert [event.id for event in episodic_mod.search_events(conn, query="timeout")] == legacy_ids
 
     barrier = Barrier(2, timeout=10)
@@ -273,10 +235,10 @@ def test_task_upgrade_is_atomic_concurrent_and_preserves_legacy_fts(tmp_path, ve
         list(pool.map(lambda _: upgrade(), range(2)))
 
     with closing(store_mod.connect(db)) as conn:
+        assert store_mod.has_task_schema(conn)
         task_id = task_library.create_task(conn, "Migrated task")["id"]
         task_library.link_event(conn, task_id, 1)
         store_mod.init_schema(conn)
         assert [event.id for event in episodic_mod.search_events(conn, query="timeout", task_id=task_id)] == [1]
         assert [event.id for event in episodic_mod.search_events(conn, query="timeout")] == legacy_ids
         assert len(transcript_mod.search_messages(conn, query="legacy")) == int(version > 0)
-        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

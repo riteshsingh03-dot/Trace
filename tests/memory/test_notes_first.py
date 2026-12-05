@@ -30,14 +30,14 @@ def repo(tmp_path):
 
 def test_named_function_gets_its_approved_rule_verbatim(repo):
     request = "Apply the page-size policy in clamp_limit.\nFile: pkg/limits.py"
-    result = session_context.get_session_start_context(repo / ".agent-memory" / "memory.db", query=request,
+    result = session_context.get_session_start_context(repo / ".agent-memory" / "store.json", query=request,
                                                        project_root=repo, notes_first=True)
     assert result["notes"] == result["text"] == RULE and result["items"] == []
-    assert dialogue.recall(repo / ".agent-memory" / "memory.db", "s1", request) == RULE
+    assert dialogue.recall(repo / ".agent-memory" / "store.json", "s1", request) == RULE
 
 
 def test_off_switch_unrelated_requests_and_pull_paths_keep_old_behavior(repo, monkeypatch):
-    db = repo / ".agent-memory" / "memory.db"  # no database: the old path yields nothing
+    db = repo / ".agent-memory" / "store.json"  # no store: the old path yields nothing
     assert dialogue.recall(db, "s1", "Rename the README") == ""
     assert "notes" not in session_context.get_session_start_context(db, query="fix clamp_limit", project_root=repo)
     monkeypatch.setenv("TRACE_NOTES_FIRST", "0")
@@ -69,7 +69,7 @@ def test_notes_respect_character_and_item_budget(repo):
     (repo / ".trace" / "RULES.md").write_text(text, encoding="utf-8")
     git(repo, "commit", "-qam", "many reviewed rules")
     result = session_context.get_session_start_context(
-        repo / ".agent-memory" / "memory.db", project_root=repo, notes_first=True,
+        repo / ".agent-memory" / "store.json", project_root=repo, notes_first=True,
         query="fix clamp_limit in pkg/limits.py", max_items=4, max_chars=160,
     )
     assert result["truncated"] and len(result["notes"]) <= 160

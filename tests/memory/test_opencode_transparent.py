@@ -233,7 +233,7 @@ def test_setup_installs_memory_plugin(temp_project):
     assert dynamic_imports, "expected dynamic node: imports"
     assert all('node:' in imp for imp in dynamic_imports), dynamic_imports
     # Baked absolute paths (consistent with the MCP command).
-    assert ".agent-memory" in source and "memory.db" in source
+    assert ".agent-memory" in source and "store.json" in source
     assert "opencode.db" in source
     assert "memory.message_context" in source
     # Fail-open: every fallible section is guarded.

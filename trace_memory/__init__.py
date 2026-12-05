@@ -2,7 +2,7 @@
 
 The ``trace_memory`` package is the user-facing CLI layer for daily use
 (the ``trace`` command: ``trace init`` / ``trace status`` / ``trace report``).
-It is a thin wrapper over the existing ``memory`` package (SQLite + FTS5
+It is a thin wrapper over the existing ``memory`` package (Neo4j graph
 storage, tree-sitter structural index, episodic events, Git-derived
 history).
 

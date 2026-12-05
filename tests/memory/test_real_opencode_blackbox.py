@@ -41,15 +41,15 @@ def _rmtree_with_retries(path: Path, timeout: float = 120.0) -> None:
 
     Mirrors test_441_environment._rmtree_with_retry (defined here once so
     both files share one implementation without import cycles; that module
-    imports this one). Every retry logs the hold state of any memory.db
+    imports this one). Every retry logs the hold state of any store.json
     under the tree so a teardown failure is self-diagnosing.
     """
     import gc
     import shutil
 
-    # Release any GC-delayed sqlite handles held by this process itself.
+    # Release any GC-delayed handles held by this process itself.
     gc.collect()
-    pending = list(path.rglob("memory.db"))
+    pending = list(path.rglob("store.json"))
     deadline = time.time() + timeout
     attempt = 0
     while True:
@@ -228,25 +228,25 @@ def _get_session_from_opencode_db(project_path: Path) -> str | None:
 def _count_transcript_messages(project_path: Path, session_id: str) -> int:
     """Count transcript messages in TRACE for a session."""
     trace_db = project_mod.db_path(project_path)
-    with closing(sqlite3.connect(trace_db)) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT COUNT(*) FROM transcript_messages WHERE session_id = ?",
-            (session_id,)
+    with closing(store_mod.connect(trace_db)) as conn:
+        rows = conn.execute_read(
+            "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) "
+            "RETURN count(m) AS c",
+            {"ws": conn.workspace_id, "sid": session_id},
         )
-        return cursor.fetchone()[0]
+        return int(rows[0]["c"])
 
 
 def _count_events(project_path: Path, session_id: str) -> int:
     """Count episodic events in TRACE for a session."""
     trace_db = project_mod.db_path(project_path)
-    with closing(sqlite3.connect(trace_db)) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT COUNT(*) FROM events WHERE payload LIKE ?",
-            (f'%{session_id}%',)
+    with closing(store_mod.connect(trace_db)) as conn:
+        rows = conn.execute_read(
+            "MATCH (e:Event {workspace_id: $ws}) "
+            "WHERE toLower(e.payload) CONTAINS toLower($sid) RETURN count(e) AS c",
+            {"ws": conn.workspace_id, "sid": session_id},
         )
-        return cursor.fetchone()[0]
+        return int(rows[0]["c"])
 
 
 class TestRealOpenCodeBlackBox:
@@ -301,13 +301,16 @@ class TestRealOpenCodeBlackBox:
 
         # 6. Verify actual interaction content
         trace_db = project_mod.db_path(temp_project)
-        with closing(sqlite3.connect(trace_db)) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT session_id, role, content FROM transcript_messages WHERE session_id = ? ORDER BY id",
-                (session_id,)
-            )
-            rows = cursor.fetchall()
+        with closing(store_mod.connect(trace_db)) as conn:
+            rows = [
+                (r["session_id"], r["role"], r["content"])
+                for r in conn.execute_read(
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) "
+                    "RETURN m.session_id AS session_id, m.role AS role, m.content AS content "
+                    "ORDER BY m.id ASC",
+                    {"ws": conn.workspace_id, "sid": session_id},
+                )
+            ]
             print(f"Captured messages: {len(rows)}")
             for row in rows:
                 print(f"  {row}")
@@ -384,23 +387,28 @@ class TestRealOpenCodeBlackBox:
 
         # Verify content isolation - session 1 has ALPHA_ONLY, session 2 has BETA_ONLY
         trace_db = project_mod.db_path(temp_project)
-        with closing(sqlite3.connect(trace_db)) as conn:
-            cursor = conn.cursor()
-            
+        with closing(store_mod.connect(trace_db)) as conn:
+            ws = conn.workspace_id
             # Check session 1 has ALPHA_ONLY
-            cursor.execute(
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id_1,)
-            )
-            user_msgs_1 = [row[0] for row in cursor.fetchall()]
+            user_msgs_1 = [
+                r["c"]
+                for r in conn.execute_read(
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                    "RETURN m.content AS c ORDER BY m.id ASC",
+                    {"ws": ws, "sid": session_id_1},
+                )
+            ]
             assert any("ALPHA_ONLY" in msg for msg in user_msgs_1), "Session 1 missing ALPHA_ONLY"
-            
+
             # Check session 2 has BETA_ONLY
-            cursor.execute(
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id_2,)
-            )
-            user_msgs_2 = [row[0] for row in cursor.fetchall()]
+            user_msgs_2 = [
+                r["c"]
+                for r in conn.execute_read(
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                    "RETURN m.content AS c ORDER BY m.id ASC",
+                    {"ws": ws, "sid": session_id_2},
+                )
+            ]
             assert any("BETA_ONLY" in msg for msg in user_msgs_2), "Session 2 missing BETA_ONLY"
             
             # Verify cross-isolation: session 1 doesn't have BETA_ONLY, session 2 doesn't have ALPHA_ONLY
@@ -519,35 +527,32 @@ class TestRealOpenCodePersistence:
         # Verify session 1 not duplicated
         count1_after = _count_transcript_messages(temp_project, session_id_1)
         trace_db = project_mod.db_path(temp_project)
-        with closing(sqlite3.connect(trace_db)) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT COUNT(*) FROM transcript_messages WHERE session_id = ?",
-                (session_id_1,)
-            )
-            count1_after = cursor.fetchone()[0]
-            # Get original count
-            cursor.execute(
-                "SELECT COUNT(*) FROM transcript_messages WHERE session_id = ?",
-                (session_id_1,)
-            )
-            # The count should be the same (no duplicates)
-            # We can't easily get the "before" count here since we didn't store it,
-            # but we can verify the content is correct
-            
+        with closing(store_mod.connect(trace_db)) as conn:
+            ws = conn.workspace_id
+            count1_after = conn.execute_read(
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) RETURN count(m) AS c",
+                {"ws": ws, "sid": session_id_1},
+            )[0]["c"]
+
             # Verify content correctness
-            cursor.execute(
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id_1,)
-            )
-            user_msgs_1 = [row[0] for row in cursor.fetchall()]
+            user_msgs_1 = [
+                r["c"]
+                for r in conn.execute_read(
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                    "RETURN m.content AS c ORDER BY m.id ASC",
+                    {"ws": ws, "sid": session_id_1},
+                )
+            ]
             assert any("RESTART_BEFORE_STOP" in msg for msg in user_msgs_1), "Session 1 content corrupted"
 
-            cursor.execute(
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id_2,)
-            )
-            user_msgs_2 = [row[0] for row in cursor.fetchall()]
+            user_msgs_2 = [
+                r["c"]
+                for r in conn.execute_read(
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                    "RETURN m.content AS c ORDER BY m.id ASC",
+                    {"ws": ws, "sid": session_id_2},
+                )
+            ]
             assert any("RESTART_DURING_STOP" in msg for msg in user_msgs_2), "Session 2 content missing"
 
         assert service.is_running()
@@ -591,13 +596,15 @@ class TestRealOpenCodePersistence:
 
         # Verify content before restart
         trace_db = project_mod.db_path(temp_project)
-        with closing(sqlite3.connect(trace_db)) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id,)
-            )
-            user_msgs_before = [row[0] for row in cursor.fetchall()]
+        with closing(store_mod.connect(trace_db)) as conn:
+            user_msgs_before = [
+                r["c"]
+                for r in conn.execute_read(
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                    "RETURN m.content AS c ORDER BY m.id ASC",
+                    {"ws": conn.workspace_id, "sid": session_id},
+                )
+            ]
             assert any("DEDUP_TEST_CONTENT" in msg for msg in user_msgs_before)
 
         # Stop and restart service
@@ -613,13 +620,15 @@ class TestRealOpenCodePersistence:
         assert count_after == count_before, f"Duplicates detected: {count_before} -> {count_after}"
 
         # Verify content unchanged
-        with closing(sqlite3.connect(trace_db)) as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id,)
-            )
-            user_msgs_after = [row[0] for row in cursor.fetchall()]
+        with closing(store_mod.connect(trace_db)) as conn:
+            user_msgs_after = [
+                r["c"]
+                for r in conn.execute_read(
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                    "RETURN m.content AS c ORDER BY m.id ASC",
+                    {"ws": conn.workspace_id, "sid": session_id},
+                )
+            ]
             assert user_msgs_after == user_msgs_before, "Content changed after restart"
 
         adapter.stop_monitoring(temp_project)
@@ -685,13 +694,11 @@ class TestRealOpenCodeIsolation:
 
             # Cross-check: project 1 session not in project 2 TRACE
             trace_db2 = project_mod.db_path(project2)
-            with closing(sqlite3.connect(trace_db2)) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT COUNT(*) FROM transcript_messages WHERE session_id = ?",
-                    (session_id_1,)
-                )
-                cross_count = cursor.fetchone()[0]
+            with closing(store_mod.connect(trace_db2)) as conn:
+                cross_count = conn.execute_read(
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) RETURN count(m) AS c",
+                    {"ws": conn.workspace_id, "sid": session_id_1},
+                )[0]["c"]
                 assert cross_count == 0, "Cross-project leakage detected"
 
             adapter1.stop_monitoring(temp_project)
@@ -778,15 +785,14 @@ class TestNullDirectoryRegression:
 
             # Neither session may appear in TRACE.
             trace_db = project_mod.db_path(temp_project)
-            conn = sqlite3.connect(trace_db)
+            conn = store_mod.connect(trace_db)
             try:
-                cursor = conn.cursor()
+                ws = conn.workspace_id
                 for sid in (empty_session, wrong_session):
-                    cursor.execute(
-                        "SELECT COUNT(*) FROM transcript_messages WHERE session_id = ?",
-                        (sid,)
-                    )
-                    count = cursor.fetchone()[0]
+                    count = conn.execute_read(
+                        "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) RETURN count(m) AS c",
+                        {"ws": ws, "sid": sid},
+                    )[0]["c"]
                     assert count == 0, f"Session {sid} with unusable directory leaked into TRACE"
             finally:
                 conn.close()

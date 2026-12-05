@@ -830,7 +830,7 @@ def _is_trace_mcp(entry: object) -> bool:
         module = command.index("-m", 1) + 1
         database = Path(command[command.index("--db", module + 1) + 1])
         root = Path(command[command.index("--repo", module + 1) + 1])
-        return command[module] == "memory.mcp_server" and database == root / ".agent-memory" / "memory.db"
+        return command[module] == "memory.mcp_server" and database == root / store_mod.MEMORY_DIRNAME / store_mod.STORE_FILENAME
     except (IndexError, ValueError):
         return False
 

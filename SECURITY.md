@@ -21,7 +21,7 @@ Include, where possible:
 - what you ran (`trace` command, MCP call, or benchmark invocation)
 - TRACE version (`trace --version`) and platform (OS, Python version)
 - what you expected vs. what happened
-- whether local memory data (`.agent-memory/memory.db`) was involved
+- whether local memory data (`.agent-memory/store.json` / Neo4j workspace) was involved
 
 If private vulnerability reporting is not enabled on the repository yet,
 open a minimal public issue that says only "possible security issue —
@@ -38,10 +38,10 @@ to arrange a private channel.
 
 ## Scope Notes for Reviewers
 
-- TRACE stores project memory in local SQLite
-  (`<project>/.agent-memory/memory.db`). Keep the database and backup files
-  in private directories and out of Git. SQLite storage and backup files
-  have no application-level encryption.
+- TRACE stores project memory in a Neo4j 5 workspace linked by
+  `<project>/.agent-memory/store.json`. Keep the workspace manifest, database,
+  and backup files in private directories and out of Git. TRACE workspace data
+  and JSON backup snapshots have no application-level encryption.
 - An agent may include retrieved excerpts in model requests. The benchmark
   can also contact a configured provider. Review the provider and the
   project's capture settings before using sensitive data.

@@ -74,7 +74,7 @@ def test_repeated_reference_runs_fresh_dbs(tmp_path, repo_root, monkeypatch):
     )
     assert len(outcomes) == 2
     dbs = [
-        Path(o["workspace"]) / ".agent-memory" / "memory.db"
+        Path(o["workspace"]) / ".agent-memory" / "store.json"
         for o in outcomes
     ]
     assert dbs[0] != dbs[1]
@@ -87,7 +87,12 @@ def test_repeated_reference_runs_fresh_dbs(tmp_path, repo_root, monkeypatch):
     for db in dbs:
         conn = store_mod.connect(db)
         try:
-            counts.append(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
+            counts.append(
+                conn.execute_read(
+                    "MATCH (s:Symbol {workspace_id: $ws}) RETURN count(s) AS c",
+                    {"ws": conn.workspace_id},
+                )[0]["c"]
+            )
         finally:
             conn.close()
     assert counts[0] == counts[1] > 0

@@ -96,16 +96,22 @@ def test_native_map_resolves_rubaru_shape_and_refreshes_dirty_checkout(tmp_path,
                       {"type": "git", "commit": commit, "path": "apps/web/lib/media-gallery.ts"}],
             project_root=project,
         )
-        calls = conn.execute(
-            "SELECT source_file,source_line,target_file,target_symbol FROM code_links WHERE kind='calls' ORDER BY source_file"
+        calls = conn.execute_read(
+            "MATCH (l:CodeLink {workspace_id: $ws, kind: 'calls'}) "
+            "RETURN l.source_file AS sf, l.source_line AS sl, l.target_file AS tf, l.target_symbol AS ts "
+            "ORDER BY l.source_file",
+            {"ws": conn.workspace_id},
         )
-        assert [tuple(row) for row in calls] == [
+        assert [(r["sf"], r["sl"], r["tf"], r["ts"]) for r in calls] == [
             ("apps/web/lib/featured-media.ts", 2, "apps/web/lib/media-gallery.ts", "mountMedia"),
             ("apps/web/pages/[slug]/Media.astro", 10, "apps/web/lib/media-gallery.ts", "mountMedia"),
             ("apps/worker/caller.jsx", 2, "apps/worker/worker.js", "handle"),
             ("tools/start.py", 2, "tools/build.py", "build"),
         ]
-        assert conn.execute("SELECT COUNT(*) FROM code_links WHERE target_file='packages/contracts/src/index.ts'").fetchone()[0] == 1
+        assert conn.execute_read(
+            "MATCH (l:CodeLink {workspace_id: $ws, target_file: 'packages/contracts/src/index.ts'}) RETURN count(l) AS c",
+            {"ws": conn.workspace_id},
+        )[0]["c"] == 1
         assert len(store.find_callers(conn, "mountMedia")) >= 3
     command = ["obsidian", "--map", "--project", str(project), "--vault", str(vault),
                "--focus", "apps\\web\\lib\\media-gallery.ts"]
@@ -145,7 +151,10 @@ def test_native_map_resolves_rubaru_shape_and_refreshes_dirty_checkout(tmp_path,
     assert "· stale" in updated_text and "featured-media" not in updated_text
     _check_links(vault, updated)
     with closing(store.connect(database)) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        assert conn.execute_read(
+            "MATCH (e:Event {workspace_id: $ws}) RETURN count(e) AS c",
+            {"ws": conn.workspace_id},
+        )[0]["c"] == 1
     home.write_text("# My edited map entry\n", encoding="utf-8")
     assert cli.main(command) == 2
     assert "was kept" in capsys.readouterr().err
@@ -165,7 +174,13 @@ def test_map_skips_redirects_and_ignores_untracked_dependencies(tmp_path):
     _put(project, "public.ts", "export const visible_fixture = 1;")
     project_mod.init_project(project)
     with closing(store.connect(project_mod.db_path(project))) as conn:
-        assert [row[0] for row in conn.execute("SELECT file FROM indexed_code_files")] == ["public.ts"]
+        assert [
+            row["file"]
+            for row in conn.execute_read(
+                "MATCH (f:IndexedFile {workspace_id: $ws}) RETURN f.file AS file ORDER BY f.file",
+                {"ws": conn.workspace_id},
+            )
+        ] == ["public.ts"]
 
 
 def test_failed_index_preserves_previous_links_and_fingerprint(tmp_path, monkeypatch):
@@ -176,7 +191,16 @@ def test_failed_index_preserves_previous_links_and_fingerprint(tmp_path, monkeyp
     project_mod.init_project(project)
     database = project_mod.db_path(project)
     with closing(store.connect(database)) as conn:
-        before = [tuple(row) for row in conn.execute("SELECT * FROM code_links")]
+        before = [
+            (r["sf"], r["tf"], r["kind"], r["sl"], r["ts"], r["tl"])
+            for r in conn.execute_read(
+                "MATCH (l:CodeLink {workspace_id: $ws}) "
+                "RETURN l.source_file AS sf, l.target_file AS tf, l.kind AS kind, "
+                "l.source_line AS sl, l.target_symbol AS ts, l.target_line AS tl "
+                "ORDER BY sf, tf, kind, sl, ts, tl",
+                {"ws": conn.workspace_id},
+            )
+        ]
         fingerprint = store.get_structural_fingerprint(conn)
     _put(project, "use.ts", "export function different() {}\n")
 
@@ -187,6 +211,16 @@ def test_failed_index_preserves_previous_links_and_fingerprint(tmp_path, monkeyp
     with pytest.raises(RuntimeError, match="injected index failure"):
         structural.index_workspace(project, database)
     with closing(store.connect(database)) as conn:
-        assert [tuple(row) for row in conn.execute("SELECT * FROM code_links")] == before
+        after = [
+            (r["sf"], r["tf"], r["kind"], r["sl"], r["ts"], r["tl"])
+            for r in conn.execute_read(
+                "MATCH (l:CodeLink {workspace_id: $ws}) "
+                "RETURN l.source_file AS sf, l.target_file AS tf, l.kind AS kind, "
+                "l.source_line AS sl, l.target_symbol AS ts, l.target_line AS tl "
+                "ORDER BY sf, tf, kind, sl, ts, tl",
+                {"ws": conn.workspace_id},
+            )
+        ]
+        assert after == before
         assert store.get_structural_fingerprint(conn) == fingerprint
         assert store.find_definition(conn, "different") == []

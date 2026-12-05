@@ -5,11 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import sqlite3
 import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from memory import episodic, evidence, redact, store, task_library, transcript
 from memory.opencode_files import require_local_paths
@@ -54,7 +54,7 @@ def _summary(event: episodic.Event) -> str:
     return " — ".join(dict.fromkeys(part.strip() for part in parts if isinstance(part, str) and part.strip()))
 
 
-def _recent(conn: sqlite3.Connection, task_id: str | None) -> list[tuple[episodic.Event, str]]:
+def _recent(conn: Any, task_id: str | None) -> list[tuple[episodic.Event, str]]:
     events = episodic.search_events(
         conn, task_id=task_id, unassigned_only=task_id is None, newest_first=True, limit=store.MAX_LIMIT,
     )
@@ -97,7 +97,7 @@ def _entries(project: Path, rows, objects, visible: set[int]) -> list[str]:
     return lines or ["", "No readable entries in the recent records."]
 
 
-def _snapshot(conn: sqlite3.Connection) -> dict:
+def _snapshot(conn: Any) -> dict:
     tasks = task_library.list_tasks(conn, limit=MAX_TASKS) if store.has_task_schema(conn) else []
     return {
         "counts": project_mod.memory_counts(conn),
@@ -106,7 +106,11 @@ def _snapshot(conn: sqlite3.Connection) -> dict:
         "unassigned": _recent(conn, None),
         "sessions": [(session, task_library.bound_task_id(conn, session["session_id"]))
                      for session in transcript.list_sessions(conn, limit=MAX_ITEMS)],
-        "symbols": conn.execute("SELECT name, file, line FROM symbols ORDER BY id LIMIT ?", (MAX_ITEMS,)).fetchall(),
+        "symbols": conn.execute_read(
+            "MATCH (s:Symbol {workspace_id: $ws}) "
+            "RETURN s.name AS name, s.file AS file, s.line AS line ORDER BY s.id LIMIT $limit",
+            {"ws": conn.workspace_id, "limit": MAX_ITEMS},
+        ),
     }
 
 
@@ -171,12 +175,10 @@ def project_identity(project: Path) -> tuple[str, str]:
 def export(project: Path, vault: Path) -> Path:
     """Publish a new snapshot or refresh an unchanged generated note."""
     database = project_mod.require_db(project)
-    require_local_paths(project, database, Path(str(database) + "-wal"), Path(str(database) + "-shm"))
+    require_local_paths(project, database)
     slug, key = project_identity(project)
     privacy = project_mod.privacy_info(project)
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
+    with closing(store.connect(database, read_only=True)) as conn:
         snapshot = _snapshot(conn)
     note = vault / f"TRACE {slug} {key}.md"
     publish_note(vault, note, f"<!-- TRACE snapshot {key} ", _render(snapshot, project, privacy))

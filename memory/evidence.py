@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import re
-import sqlite3
 import stat
 from pathlib import Path
+from typing import Any
 
 from memory import episodic, redact, store, synthetic, task_library
 
@@ -94,7 +94,7 @@ def freshness(project: Path | None, path: str, objects) -> str:
 
 
 def expand(
-    conn: sqlite3.Connection,
+    conn: Any,
     project: Path | None,
     reference: str,
     *,
@@ -109,15 +109,22 @@ def expand(
     store.ensure_evidence_schema(conn)
     if task_id is not None:
         task_library.get_task(conn, task_id)
-    scope = " AND e.task_id = ?" if task_id is not None else ""
-    row = conn.execute(
-        "SELECT l.transcript_id, l.git_commit, l.git_path, e.id AS event_id, e.task_id"
-        " FROM event_evidence l JOIN events e ON e.id = l.event_id"
-        f" WHERE l.reference = ?{scope}",
-        (reference, task_id) if task_id is not None else (reference,),
-    ).fetchone()
-    if row is None:
+    ws = conn.workspace_id
+    params: dict[str, Any] = {"uid": f"{ws}::{reference}", "ws": ws}
+    scope = ""
+    if task_id is not None:
+        scope = " AND e.task_id = $task_id"
+        params["task_id"] = task_id
+    rows = conn.execute_read(
+        f"MATCH (e:Event {{workspace_id: $ws}})-[:HAS_EVIDENCE]->(ev:Evidence {{uid: $uid}}) "
+        f"WHERE true{scope} "
+        "RETURN ev.transcript_id AS transcript_id, ev.git_commit AS git_commit, ev.git_path AS git_path, "
+        "e.id AS event_id, e.task_id AS task_id",
+        params,
+    )
+    if not rows:
         raise ValueError("evidence reference is unavailable in this project or task")
+    row = rows[0]
     superseded_by = episodic.superseded_map(conn, row["task_id"]).get(row["event_id"])
     record = {
         "reference": reference,
@@ -130,14 +137,18 @@ def expand(
     text = None
     if row["transcript_id"] is not None:
         record.update(type="transcript", message_id=row["transcript_id"])
-        msg = conn.execute(
-            "SELECT CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content END AS excerpt"
-            " FROM transcript_messages WHERE id = ?",
-            (MAX_SOURCE_BYTES, row["transcript_id"]),
-        ).fetchone()
-        record["status"] = "missing" if msg is None else "too_large"
-        if msg is not None:
-            text = msg["excerpt"]
+        msg_rows = conn.execute_read(
+            "MATCH (m:TranscriptMessage {uid: $m_uid}) RETURN m.content AS content",
+            {"m_uid": f"{ws}::{int(row['transcript_id'])}"},
+        )
+        if not msg_rows:
+            record["status"] = "missing"
+        else:
+            raw_content = str(msg_rows[0]["content"] or "")
+            if len(raw_content.encode("utf-8")) <= MAX_SOURCE_BYTES:
+                text = raw_content
+            else:
+                record["status"] = "too_large"
     else:
         commit, path = row["git_commit"], row["git_path"]
         record.update(

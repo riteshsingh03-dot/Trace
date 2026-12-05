@@ -165,7 +165,7 @@ def env(tmp_path):
     project = tmp_path / "proj"
     project.mkdir()
     oc = FakeOpenCode(tmp_path / "opencode.db")
-    trace_db = project / ".agent-memory" / "memory.db"
+    trace_db = project / ".agent-memory" / "store.json"
     service = OpenCodeCaptureService(project, oc.path, trace_db, "proj", CaptureConfig())
     state = service._prepare_state()  # first run: cursors start at the (empty) end
     yield project, oc, trace_db, service, state
@@ -177,10 +177,21 @@ def _inject(trace_db: Path, current: str = "ses_current") -> str:
     return synthetic_mod.render_user_block(result["items"])
 
 
-def _rows(trace_db: Path, sql: str, params: tuple = ()) -> list:
-    conn = sqlite3.connect(trace_db)
+def _oc_rows(oc_db: Path, sql: str, params: tuple = ()) -> list:
+    conn = sqlite3.connect(oc_db)
     try:
         return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def _trace_rows(trace_db: Path, cypher: str, params: dict | None = None) -> list[dict]:
+    conn = store_mod.connect(trace_db)
+    try:
+        query_params = {"ws": conn.workspace_id}
+        if params:
+            query_params.update(params)
+        return conn.execute_read(cypher, query_params)
     finally:
         conn.close()
 
@@ -239,7 +250,11 @@ def test_legacy_status_rows_never_injected(env):
     service.capture_pass(state)
     # Rows stored by the previous capture version (step-finish as assistant text).
     conn = store_mod.connect(trace_db)
-    session_id = _rows(trace_db, "SELECT session_id FROM transcript_messages LIMIT 1")[0][0]
+    session_id = _trace_rows(
+        trace_db,
+        "MATCH (m:TranscriptMessage {workspace_id: $ws}) "
+        "RETURN m.session_id AS session_id ORDER BY m.id ASC LIMIT 1",
+    )[0]["session_id"]
     for n in range(30):
         transcript_mod.record_message(
             conn, session_id=session_id, role="assistant",
@@ -249,8 +264,12 @@ def test_legacy_status_rows_never_injected(env):
         )
     conn.close()
     _assert_facts_and_no_noise(_inject(trace_db))
-    stored = _rows(trace_db, "SELECT COUNT(*) FROM transcript_messages WHERE source_id NOT LIKE 'part:legacy%'"
-                             " AND content IN ('tool-calls', 'stop')")[0][0]
+    stored = _trace_rows(
+        trace_db,
+        "MATCH (m:TranscriptMessage {workspace_id: $ws}) "
+        "WHERE NOT coalesce(m.source_id, '') STARTS WITH 'part:legacy' "
+        "AND m.content IN ['tool-calls', 'stop'] RETURN count(m) AS c",
+    )[0]["c"]
     assert stored == 0, "current capture must not store status rows"
 
 
@@ -265,20 +284,20 @@ def test_incomplete_streaming_text_is_held_then_captured_once(env):
     oc.user_turn(sid, "a later user message")  # rows after the pending part still flow
     service.capture_pass(state)
     held_at = state.cursors["part"]
-    assert _rows(trace_db, "SELECT content FROM transcript_messages WHERE role='assistant'") == []
-    assert _rows(trace_db, "SELECT content FROM transcript_messages WHERE role='user'") == [("a later user message",)]
+    assert [r["c"] for r in _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'assistant'}) RETURN m.content AS c")] == []
+    assert [r["c"] for r in _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'user'}) RETURN m.content AS c")] == ["a later user message"]
 
     oc.update_part(pid, {"type": "text", "text": "The root cau", "time": {"start": start}})
     service.capture_pass(state)
-    assert _rows(trace_db, "SELECT content FROM transcript_messages WHERE role='assistant'") == []
+    assert [r["c"] for r in _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'assistant'}) RETURN m.content AS c")] == []
     assert state.cursors["part"] == held_at, "cursor must stay below the streaming part"
 
     final = "The root cause is middleware order."
     oc.update_part(pid, {"type": "text", "text": final, "time": {"start": start, "end": oc._now()}})
     service.capture_pass(state)
     service.capture_pass(state)
-    assert _rows(trace_db, "SELECT content FROM transcript_messages WHERE role='assistant'") == [(final,)]
-    assert _rows(trace_db, "SELECT COUNT(*) FROM transcript_messages WHERE role='user'")[0][0] == 1
+    assert [r["c"] for r in _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'assistant'}) RETURN m.content AS c")] == [final]
+    assert _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'user'}) RETURN count(m) AS c")[0]["c"] == 1
     assert state.cursors["part"] > held_at
 
 
@@ -290,9 +309,9 @@ def test_abandoned_part_stops_holding_the_cursor(env):
     service.capture_pass(state)
     oc.complete_message(mid)  # turn ended (cancelled) without completing the part
     service.capture_pass(state)
-    rows = _rows(trace_db, "SELECT content, metadata FROM transcript_messages WHERE role='assistant'")
-    assert len(rows) == 1 and json.loads(rows[0][1]).get("incomplete") is True
-    assert state.cursors["part"] == _rows(oc.path, "SELECT MAX(rowid) FROM part")[0][0]
+    rows = _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'assistant'}) RETURN m.content AS content, m.metadata AS metadata")
+    assert len(rows) == 1 and json.loads(rows[0]["metadata"]).get("incomplete") is True
+    assert state.cursors["part"] == _oc_rows(oc.path, "SELECT MAX(rowid) FROM part")[0][0]
 
 
 def test_abandoned_partial_text_is_never_injected(env):
@@ -345,16 +364,21 @@ def test_rendered_block_respects_the_character_limit(tmp_path):
 
 
 def test_manual_records_are_not_collapsed_by_migration(tmp_path):
-    db = tmp_path / "manual.db"
+    db = tmp_path / "manual.json"
     conn = store_mod.connect(db)
     store_mod.init_schema(conn)
     for text in ("first note", "second note"):
         transcript_mod.record_message(conn, session_id="m", role="user", content=text,
                                       metadata={"message_id": "same", "author": "me"})
-    conn.execute("PRAGMA user_version = 0")
-    conn.commit()
+    conn.execute_write("MATCH (w:WorkspaceMeta {uid: $ws}) SET w.schema_version = 0", {"ws": conn.workspace_id})
     store_mod.init_schema(conn)
-    rows = [r[0] for r in conn.execute("SELECT content FROM transcript_messages ORDER BY id")]
+    rows = [
+        r["c"]
+        for r in conn.execute_read(
+            "MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN m.content AS c ORDER BY m.id ASC",
+            {"ws": conn.workspace_id},
+        )
+    ]
     conn.close()
     assert rows == ["first note", "second note"]
 
@@ -380,7 +404,7 @@ def test_restart_after_successful_capture(env):
     oc.long_session(project, steps=5)
     service.capture_pass(state)
     service._save_cursors(state.cursors)
-    before = _rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0]
+    before = _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN count(m) AS c")[0]["c"]
 
     restarted = OpenCodeCaptureService(project, oc.path, trace_db, "proj", CaptureConfig())
     state2 = restarted._prepare_state()
@@ -388,7 +412,7 @@ def test_restart_after_successful_capture(env):
     sid2 = oc.session(project)
     oc.user_turn(sid2, "follow-up question after restart")
     restarted.capture_pass(state2)
-    after = _rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0]
+    after = _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN count(m) AS c")[0]["c"]
     assert after == before + 2  # the new session row + its user message, nothing replayed twice
 
 
@@ -404,7 +428,7 @@ def test_restart_after_persistence_failure(env, monkeypatch):
     def flaky(conn, **fields):
         if "SECRETCONTENT" in fields.get("content", ""):
             calls["n"] += 1
-            raise sqlite3.OperationalError("database is locked")
+            raise store_mod.StoreError("database is locked")
         return real(conn, **fields)
 
     monkeypatch.setattr(transcript_mod, "record_message", flaky)
@@ -412,7 +436,7 @@ def test_restart_after_persistence_failure(env, monkeypatch):
         service.capture_pass(state)
     service._save_cursors(state.cursors)
     assert state.errors == 1 and "database is locked" in state.last_error
-    contents = [r[0] for r in _rows(trace_db, "SELECT content FROM transcript_messages WHERE role='user'")]
+    contents = [r["c"] for r in _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'user'}) RETURN m.content AS c ORDER BY m.id ASC")]
     assert contents == ["first message"], "nothing after the failed row may be skipped past"
     log = (project / ".trace-service" / "service.log").read_text(encoding="utf-8")
     assert "database is locked" in log and "SECRETCONTENT" not in log
@@ -420,7 +444,7 @@ def test_restart_after_persistence_failure(env, monkeypatch):
     monkeypatch.setattr(transcript_mod, "record_message", real)
     restarted = OpenCodeCaptureService(project, oc.path, trace_db, "proj", CaptureConfig())
     restarted.capture_pass(restarted._prepare_state())
-    contents = [r[0] for r in _rows(trace_db, "SELECT content FROM transcript_messages WHERE role='user'")]
+    contents = [r["c"] for r in _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'user'}) RETURN m.content AS c ORDER BY m.id ASC")]
     assert contents == ["first message", "SECRETCONTENT message that fails to persist", "third message"]
 
 
@@ -431,17 +455,17 @@ def test_failed_commit_rolls_back_progress_and_loses_nothing(env, monkeypatch):
 
     def fail_once(*args, **kwargs):
         monkeypatch.setattr(store_mod, "set_monitor_cursors", real)
-        raise sqlite3.OperationalError("disk I/O error")
+        raise store_mod.StoreError("disk I/O error")
 
     monkeypatch.setattr(store_mod, "set_monitor_cursors", fail_once)
     with pytest.raises(CaptureError):
         service.capture_pass(state)
-    assert _rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0] == 0, "nothing may be half-committed"
+    assert _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN count(m) AS c")[0]["c"] == 0, "nothing may be half-committed"
     assert state.cursors == {"session": 0, "message": 0, "part": 0}, "in-memory progress must roll back"
 
     service.capture_pass(state)
     _assert_facts_and_no_noise(_inject(trace_db))
-    sources = [r[0] for r in _rows(trace_db, "SELECT source_id FROM transcript_messages")]
+    sources = [r["s"] for r in _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN m.source_id AS s")]
     assert len(sources) == len(set(sources))
 
 
@@ -449,39 +473,54 @@ def test_replaying_parts_never_duplicates(env):
     project, oc, trace_db, service, state = env
     oc.long_session(project, steps=4)
     service.capture_pass(state)
-    count = _rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0]
+    count = _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN count(m) AS c")[0]["c"]
     # Cursor rolled back to zero (abrupt kill before any save): full replay.
     replay = OpenCodeCaptureService(project, oc.path, trace_db, "proj", CaptureConfig())
     replay_state = replay._prepare_state()
     replay_state.cursors = {"session": 0, "message": 0, "part": 0}
     replay.capture_pass(replay_state)
     replay.capture_pass(replay_state)
-    assert _rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0] == count
+    assert _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN count(m) AS c")[0]["c"] == count
 
 
 def test_migration_and_capture_share_source_id_format(tmp_path):
-    db = tmp_path / "memory.db"
+    db = tmp_path / "store.json"
     conn = store_mod.connect(db)
     store_mod.init_schema(conn)
     # Simulate rows from older versions: id only in metadata, or a bare id.
-    conn.execute("DROP INDEX idx_transcript_source_id")
+    ws = conn.workspace_id
     for sid in (None, "prt_1"):
-        conn.execute(
-            "INSERT INTO transcript_messages (session_id, role, content, timestamp, metadata, source_id)"
-            " VALUES ('s', 'assistant', 'hello', 't', ?, ?)",
-            (json.dumps({"part_type": "text", "part_id": "prt_1"}), sid),
+        msg_id = conn.next_id("message")
+        conn.execute_write(
+            "CREATE (m:TranscriptMessage {"
+            "uid: $uid, workspace_id: $ws, id: $id, session_id: 's', role: 'assistant', "
+            "content: 'hello', timestamp: 't', metadata: $metadata, source_id: $source_id, "
+            "ws_source_id: null, part_type: 'text', incomplete: false, aliases: '', word_splits: ''})",
+            {
+                "uid": f"{ws}::{msg_id}",
+                "ws": ws,
+                "id": msg_id,
+                "metadata": json.dumps({"part_type": "text", "part_id": "prt_1"}),
+                "source_id": sid,
+            },
         )
-    conn.execute("PRAGMA user_version = 0")
-    conn.commit()
+    conn.execute_write("MATCH (w:WorkspaceMeta {uid: $ws}) SET w.schema_version = 0", {"ws": ws})
     store_mod.init_schema(conn)  # migrates: one canonical row remains
     transcript_mod.record_message(
         conn, session_id="s", role="assistant", content="hello",
         metadata={"part_type": "text", "part_id": "prt_1"}, source_id="part:prt_1",
     )
-    rows = conn.execute("SELECT source_id FROM transcript_messages").fetchall()
-    fts = conn.execute("SELECT COUNT(*) FROM transcript_messages_fts").fetchone()[0]
+    rows = conn.execute_read(
+        "MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN m.source_id AS source_id",
+        {"ws": ws},
+    )
+    fts = conn.execute_read(
+        "CALL db.index.fulltext.queryNodes('transcript_messages_fts', 'hello') YIELD node "
+        "WHERE node.workspace_id = $ws RETURN count(node) AS c",
+        {"ws": ws},
+    )[0]["c"]
     conn.close()
-    assert [r[0] for r in rows] == ["part:prt_1"]
+    assert [r["source_id"] for r in rows] == ["part:prt_1"]
     assert fts <= 1
 
 
@@ -508,7 +547,7 @@ def test_opt_in_pytest_outcome_is_scoped_atomic_and_replay_safe(env, monkeypatch
     }}
     oc.part(mid, sid, tool)
     service.capture_pass(state)
-    assert _rows(trace_db, "SELECT id FROM events") == []
+    assert _trace_rows(trace_db, "MATCH (e:Event {workspace_id: $ws}) RETURN e.id AS id") == []
     oc.part(mid, sid, tool, created_ms=1)
     with closing(store_mod.connect(trace_db)) as conn:
         task_id = task_library.create_task(conn, "Fix test")["id"]
@@ -522,20 +561,20 @@ def test_opt_in_pytest_outcome_is_scoped_atomic_and_replay_safe(env, monkeypatch
     pid = oc.part(mid, sid, running, created_ms=cutoff + 1)
     oc.complete_message(mid)
     service.capture_pass(state)
-    assert _rows(trace_db, "SELECT id FROM events") == []
+    assert _trace_rows(trace_db, "MATCH (e:Event {workspace_id: $ws}) RETURN e.id AS id") == []
     oc.update_part(pid, tool)
     original = episodic.record_event
 
     def fail_event(*args, **kwargs):
-        raise sqlite3.OperationalError("synthetic write failure")
+        raise store_mod.StoreError("synthetic write failure")
 
     with monkeypatch.context() as scoped:
         scoped.setattr(episodic, "record_event", fail_event)
         with pytest.raises(CaptureError, match="synthetic write failure"):
             service.capture_pass(state)
     assert episodic.record_event is original
-    assert _rows(trace_db, "SELECT id FROM transcript_messages WHERE role = 'tool'") == []
-    assert _rows(trace_db, "SELECT id FROM events") == []
+    assert _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'tool'}) RETURN m.id AS id") == []
+    assert _trace_rows(trace_db, "MATCH (e:Event {workspace_id: $ws}) RETURN e.id AS id") == []
     original_db = oc.path.read_bytes()
     service.capture_pass(state)
     replay = service._prepare_state()
@@ -547,16 +586,22 @@ def test_opt_in_pytest_outcome_is_scoped_atomic_and_replay_safe(env, monkeypatch
         assert event.payload["outcome"] == "failed"
         assert event.payload["counts"] == {"failed": 1, "passed": 2}
         assert event.payload["failed_checks"] == ["test_contract.py::test_limit"]
-        msg = conn.execute("SELECT * FROM transcript_messages WHERE id = ?",
-                           (event.evidence[0]["message_id"],)).fetchone()
+        msg = conn.execute_read(
+            "MATCH (m:TranscriptMessage {workspace_id: $ws, id: $id}) "
+            "RETURN m.role AS role, m.metadata AS metadata",
+            {"ws": conn.workspace_id, "id": event.evidence[0]["message_id"]},
+        )[0]
         assert msg["role"] == "tool" and json.loads(msg["metadata"])["upstream_tool_id"] == pid
         opened = evidence.expand(conn, project, event.evidence_refs[0], task_id=task_id)
         assert "test_contract.py::test_limit" in opened and secret not in opened
         for i in range(26):
             episodic.record_event(conn, repo="fixture", type="observation", task_id=task_id,
                                   payload={"message": f"Routine update {i}"})
+        snapshot_text = json.dumps(store_mod.export_workspace_snapshot(conn))
     assert secret.encode() not in trace_db.read_bytes()
     assert b"python -m pytest" not in trace_db.read_bytes()
+    assert secret not in snapshot_text
+    assert "python -m pytest" not in snapshot_text
     assert "pytest outcome" not in _inject(trace_db)
     recovered = session_context.get_session_start_context(trace_db, task_id=task_id, query="Fix test")
     block = synthetic.render_user_block(recovered["items"])
@@ -569,7 +614,7 @@ def test_opt_in_pytest_outcome_is_scoped_atomic_and_replay_safe(env, monkeypatch
     assert json.loads(capsys.readouterr().out)["enabled"] is False
     oc.part(mid, sid, tool, created_ms=cutoff + 2)
     service.capture_pass(replay)
-    assert _rows(trace_db, "SELECT COUNT(*) FROM events WHERE source='capture'") == [(1,)]
+    assert _trace_rows(trace_db, "MATCH (e:Event {workspace_id: $ws, source: 'capture'}) RETURN count(e) AS c")[0]["c"] == 1
 
 
 def test_pytest_failed_identifiers_match_real_summary(tmp_path):
@@ -605,15 +650,15 @@ def test_prefixed_memory_tool_calls_captured_when_complete(env):
     oc.part(mid, sid, {"type": "tool", "tool": "github_search_events", "callID": "d",
                        "state": {"status": "completed", "input": {}, "output": "x"}})
     service.capture_pass(state)
-    tools = sorted(json.loads(r[0])["tool"] for r in _rows(trace_db, "SELECT payload FROM events"))
+    tools = sorted(json.loads(r["p"])["tool"] for r in _trace_rows(trace_db, "MATCH (e:Event {workspace_id: $ws}) RETURN e.payload AS p"))
     assert tools == ["find_definition"]  # running call waits; record_event is self-persisted
 
     oc.update_part(pid, {**running, "state": {"status": "completed", "input": {"query": "timeout"}, "output": "[]"}})
     service.capture_pass(state)
     service.capture_pass(state)
-    rows = _rows(trace_db, "SELECT source, payload FROM events ORDER BY id")
-    assert sorted(json.loads(p)["tool"] for _, p in rows) == ["find_definition", "search_events"]
-    assert {s for s, _ in rows} == {"capture"}
+    rows = _trace_rows(trace_db, "MATCH (e:Event {workspace_id: $ws}) RETURN e.source AS s, e.payload AS p ORDER BY e.id ASC")
+    assert sorted(json.loads(r["p"])["tool"] for r in rows) == ["find_definition", "search_events"]
+    assert {r["s"] for r in rows} == {"capture"}
     assert "Recent findings" not in _inject(trace_db)  # tool activity is never a "finding"
 
 
@@ -625,7 +670,7 @@ def test_plugin_injects_every_request_without_duplicates(tmp_path):
         pytest.skip("node is not installed")
     from memory import opencode_plugin as plugin_mod
 
-    db = tmp_path / "memory.db"
+    db = tmp_path / "store.json"
     conn = store_mod.connect(db)
     store_mod.init_schema(conn)
     # Characters outside the Windows ANSI code page: one "→" once made the
@@ -697,7 +742,7 @@ console.log(JSON.stringify({ spawns, seen, blocks: [count(already), count(carrie
 def test_helper_emits_utf8_on_a_piped_stdout(tmp_path):
     import os
 
-    db = tmp_path / "memory.db"
+    db = tmp_path / "store.json"
     conn = store_mod.connect(db)
     store_mod.init_schema(conn)
     transcript_mod.record_message(conn, session_id="ses_A", role="assistant",
@@ -723,7 +768,7 @@ def test_project_isolation(tmp_path):
     for name in ("alpha", "beta"):
         project = tmp_path / name
         project.mkdir()
-        svc = OpenCodeCaptureService(project, oc.path, project / ".agent-memory" / "memory.db",
+        svc = OpenCodeCaptureService(project, oc.path, project / ".agent-memory" / "store.json",
                                      name, CaptureConfig())
         services[name] = (project, svc, svc._prepare_state())
     for name, (project, _, _) in services.items():
@@ -788,7 +833,7 @@ def test_secret_redaction_synthetic_tokens(env):
     sid = oc.session(project)
     oc.user_turn(sid, "deploy with " + tokens["anthropic"])
     service.capture_pass(state)
-    stored = _rows(trace_db, "SELECT content FROM transcript_messages WHERE role='user'")[0][0]
+    stored = _trace_rows(trace_db, "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'user'}) RETURN m.content AS c ORDER BY m.id ASC")[0]["c"]
     assert tokens["anthropic"] not in stored and "REDACTED" in stored
 
 
@@ -855,7 +900,7 @@ def test_setup_merges_and_teardown_reverses(initialized_project):
     assert after["mcp"] == user["mcp"] and after["model"] == user["model"] and after["agent"] == user["agent"]
     assert result["plugin"]["status"] == "removed"
     assert not plugin_mod.plugin_path(initialized_project).exists()
-    assert (initialized_project / ".agent-memory" / "memory.db").exists(), "teardown keeps memory"
+    assert (initialized_project / ".agent-memory" / "store.json").exists(), "teardown keeps memory"
 
 
 def test_setup_refuses_foreign_plugin_before_changing_config(initialized_project):
@@ -934,7 +979,7 @@ def live_service(tmp_path):
     project = tmp_path / "svcproj"
     project.mkdir()
     oc = FakeOpenCode(tmp_path / "opencode.db")
-    service = OpenCodeCaptureService(project, oc.path, project / ".agent-memory" / "memory.db",
+    service = OpenCodeCaptureService(project, oc.path, project / ".agent-memory" / "store.json",
                                      "svcproj", CaptureConfig())
     yield project, oc, service
     service.stop(disable=False)
@@ -1025,8 +1070,8 @@ def test_capture_recovers_after_crash(live_service):
     recovered = service.ensure_running()  # what the plugin runs at the next session start
     assert recovered["status"] == "started", recovered
     assert recovered["catch_up"]["status"] == "ok"
-    contents = [r[0] for r in _rows(service.trace_db_path,
-                                    "SELECT content FROM transcript_messages WHERE role='user'")]
+    contents = [r["c"] for r in _trace_rows(service.trace_db_path,
+                                    "MATCH (m:TranscriptMessage {workspace_id: $ws, role: 'user'}) RETURN m.content AS c ORDER BY m.id ASC")]
     assert contents == ["captured while running", "written while capture was down"]
 
     service.stop()

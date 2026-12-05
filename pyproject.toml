@@ -19,6 +19,8 @@ dependencies = [
     # Lazy use: the automated suite runs keyless via fakes; only real
     # (manual, credentialed) runs touch this package.
     "openai>=1.0",
+    # Local Neo4j graph storage driver.
+    "neo4j>=5.20,<7",
 ]
 
 [project.optional-dependencies]
@@ -47,6 +49,9 @@ trace = "trace_memory.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "neo4j: requires a running Neo4j 5 instance",
+]
 
 [tool.ruff]
 line-length = 120

@@ -58,11 +58,12 @@ def _params(db_path: Path, repo: Path, root: Path, *, evidence: bool = False) ->
             *(["--evidence"] if evidence else []),
         ],
         cwd=str(REPO_ROOT),
+        env=store.mcp_environment(),
     )
 
 
 def test_mcp_task_scope_and_evidence_round_trip(tmp_path):
-    db = tmp_path / ".agent-memory" / "memory.db"
+    db = tmp_path / ".agent-memory" / "store.json"
     (tmp_path / "rules.py").write_text("def normalize(value):\n    return value\n", encoding="utf-8")
     structural_mod.index_workspace(tmp_path, db)
     with closing(store.connect(db)) as conn:
@@ -196,7 +197,7 @@ def test_mcp_episodic_round_trip(tmp_path, seeded_fixture, seeded_history):
     """Proves the default tool surface end to end with clean shutdown."""
     fixture_dir, _head = seeded_fixture
     history_dir, _shas = seeded_history
-    db_path = tmp_path / ".agent-memory" / "memory.db"
+    db_path = tmp_path / ".agent-memory" / "store.json"
     structural_mod.index_workspace(fixture_dir, db_path)
 
     async def bounded():
@@ -241,7 +242,7 @@ def test_mcp_git_history_without_repo_is_error(tmp_path, seeded_fixture):
     import sys
 
     fixture_dir, _head = seeded_fixture
-    db_path = tmp_path / "memory.db"
+    db_path = tmp_path / "store.json"
     structural_mod.index_workspace(fixture_dir, db_path)
     not_a_repo = tmp_path / "plain"
     not_a_repo.mkdir()
@@ -258,6 +259,7 @@ def test_mcp_git_history_without_repo_is_error(tmp_path, seeded_fixture):
                 str(not_a_repo),
             ],
             cwd=str(REPO_ROOT),
+            env=store.mcp_environment(),
         )
         async with stdio_client(params) as (read, write):
             async with ClientSession(read, write) as session:
@@ -275,7 +277,7 @@ def test_connected_opencode_mcp_stops_serving_memory_when_disabled(tmp_path):
     project.init_project(tmp_path)
     command = project.mcp_server_command(tmp_path, opencode=True)
     params = StdioServerParameters(command=command[0], args=command[1:], cwd=str(REPO_ROOT),
-                                  env={"PYTHONPATH": str(REPO_ROOT)})
+                                  env=store.mcp_environment({"PYTHONPATH": str(REPO_ROOT)}))
     marker = integration_marker(tmp_path)
 
     async def exercise():

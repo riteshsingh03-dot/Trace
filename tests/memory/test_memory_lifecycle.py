@@ -8,7 +8,6 @@ payload "status" (hypothesis / observed / verified) and "supersedes"
 from __future__ import annotations
 
 import os
-import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -26,7 +25,7 @@ def project(tmp_path):
     (root / "app").mkdir(parents=True)
     (root / "app" / "main.py").write_text("MIDDLEWARE = []\n", encoding="utf-8")
     (root / "app" / "other.py").write_text("X = 1\n", encoding="utf-8")
-    db = root / ".agent-memory" / "memory.db"
+    db = root / ".agent-memory" / "store.json"
     conn = store_mod.connect(db)
     store_mod.init_schema(conn)
     conn.close()
@@ -111,7 +110,7 @@ def test_relevant_change_triggers_staleness_warning(project):
 
 def test_supersession_is_project_scoped_and_validated(project, tmp_path):
     root, db = project
-    other_db = tmp_path / "other" / ".agent-memory" / "memory.db"
+    other_db = tmp_path / "other" / ".agent-memory" / "store.json"
     conn = store_mod.connect(other_db)
     store_mod.init_schema(conn)
     conn.close()
@@ -126,24 +125,24 @@ def test_supersession_is_project_scoped_and_validated(project, tmp_path):
 
 
 def test_historical_events_remain_readable(tmp_path):
-    """Events written before the lifecycle existed (old schema) still read and inject."""
+    """Events written before the lifecycle existed (old v1 schema) still read and inject."""
     root = tmp_path / "legacy"
-    db = root / ".agent-memory" / "memory.db"
-    db.parent.mkdir(parents=True)
-    conn = sqlite3.connect(db)
-    conn.executescript("""
-        CREATE TABLE events (id INTEGER PRIMARY KEY, type TEXT NOT NULL, timestamp TEXT NOT NULL,
-            source TEXT NOT NULL, repo TEXT NOT NULL, commit_sha TEXT, file TEXT, symbol TEXT,
-            payload TEXT NOT NULL DEFAULT '{}');
-        CREATE VIRTUAL TABLE events_fts USING fts5(type, symbol, file, payload_text);
-        INSERT INTO events (type, timestamp, source, repo, payload)
-            VALUES ('decision', '2026-02-01T00:00:00+00:00', 'agent', 'r', '{"decision": "legacy decision"}');
-        INSERT INTO events_fts (rowid, type, symbol, file, payload_text)
-            VALUES (1, 'decision', '', '', '{"decision": "legacy decision"}');
-    """)
-    conn.commit()
-    conn.close()
+    db = root / ".agent-memory" / "store.json"
     conn = store_mod.connect(db)
+    store_mod.init_schema(conn)
+    episodic_mod.record_event(
+        conn,
+        type="decision",
+        timestamp="2026-02-01T00:00:00+00:00",
+        source="agent",
+        repo="r",
+        payload={"decision": "legacy decision"},
+    )
+    conn.execute_write(
+        "MATCH (e:Event {workspace_id: $ws}) SET e.aliases = null, e.word_splits = null, e.task_id = null "
+        "WITH e MATCH (w:WorkspaceMeta {uid: $ws}) SET w.schema_version = 1",
+        {"ws": conn.workspace_id},
+    )
     store_mod.init_schema(conn)
     events = episodic_mod.search_events(conn, query="legacy")
     conn.close()

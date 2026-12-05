@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
@@ -24,23 +23,27 @@ def capture(db: Path, host: str, session: str, role: str, content: str, turn: st
     source_id = f"{host}:hook:{hashlib.sha256(identity.encode()).hexdigest()}"
     for attempt in range(3):
         try:
-            with closing(store.connect(db)) as conn, conn:
-                conn.execute("PRAGMA busy_timeout = 1100")
+            with closing(store.connect(db)) as conn:
                 store.ensure_capture_schema(conn)
-                conn.execute("BEGIN IMMEDIATE")
-                transcript.record_message(
-                    conn, autocommit=False, session_id=session, role="system", content="Session started",
-                    metadata={"agent": host}, source_id=f"session:{session}",
-                )
-                transcript.record_message(
-                    conn, autocommit=False, session_id=session, role=role,
-                    content=clean[:MAX_MESSAGE_CHARS], metadata={"agent": host, "source": "native_hook"},
-                    source_id=source_id,
-                )
+                conn.begin_tx(timeout=1.1)
+                try:
+                    conn.acquire_workspace_lock(timeout=1.1)
+                    transcript.record_message(
+                        conn, autocommit=False, session_id=session, role="system", content="Session started",
+                        metadata={"agent": host}, source_id=f"session:{session}",
+                    )
+                    transcript.record_message(
+                        conn, autocommit=False, session_id=session, role=role,
+                        content=clean[:MAX_MESSAGE_CHARS], metadata={"agent": host, "source": "native_hook"},
+                        source_id=source_id,
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
             return True
-        except sqlite3.OperationalError as exc:
-            code = getattr(exc, "sqlite_errorcode", 0) & 0xff
-            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or attempt == 2:
+        except store.StoreBusyError:
+            if attempt == 2:
                 raise
             time.sleep(0.05 * (attempt + 1))
     raise AssertionError("capture retry must save or raise")

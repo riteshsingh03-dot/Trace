@@ -7,11 +7,9 @@ import json
 import os
 import shutil
 import socket
-import sqlite3
 import subprocess
 import threading
 import time
-from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -107,8 +105,15 @@ def mcp_connected(log_file):
 def profile(root, python):
     home = root / "home"
     home.mkdir()
-    env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "PATHEXT")
-           if k in os.environ}
+    env = {
+        k: os.environ[k]
+        for k in (
+            "SystemRoot", "WINDIR", "COMSPEC", "SYSTEMDRIVE", "PATHEXT",
+            "TRACE_NEO4J_URI", "TRACE_NEO4J_USER", "TRACE_NEO4J_PASSWORD", "TRACE_NEO4J_DATABASE",
+            "NEO4J_URI", "NEO4J_USER", "NEO4J_USERNAME", "NEO4J_PASSWORD", "NEO4J_DATABASE",
+        )
+        if k in os.environ
+    }
     paths = [str(python.parent)]
     for name in ("git", "node", "rg"):
         binary = shutil.which(name)
@@ -150,6 +155,9 @@ def run(root, binary, python, major, managed=False, universal=False):
 
     def cli(*args, **kwargs):
         return command(str(python), "-I", "-m", "trace_memory.cli", *args, **kwargs)
+
+    def py(code, *extra):
+        return command(str(python), "-I", "-c", code, *extra).stdout.strip()
 
     version = command(str(binary), "--version").stdout.strip()
     assert version.lstrip("opencode v").startswith(f"{major}.")
@@ -215,12 +223,19 @@ def run(root, binary, python, major, managed=False, universal=False):
             assert "Selected test recording: off" in privacy
             server.wait_for_connection = major == 2
             session(f"Remember this release check keyword for later: {MARKER}.")
-            database = project / ".agent-memory" / "memory.db"
+            database = project / ".agent-memory" / "store.json"
             captured = []
             for _ in range(28):
-                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-                    captured = db.execute("SELECT id FROM transcript_messages WHERE content LIKE ?",
-                                          (f"%{MARKER}%",)).fetchall()
+                captured = json.loads(py(
+                    "import sys, json; from memory import store; "
+                    "c = store.connect(sys.argv[1]); "
+                    "r = c.execute_read("
+                    "'MATCH (m:TranscriptMessage {workspace_id: $ws}) WHERE m.content CONTAINS $k "
+                    "RETURN m.id AS id ORDER BY m.id ASC', "
+                    "{'ws': c.workspace_id, 'k': sys.argv[2]}); "
+                    "c.close(); print(json.dumps([x['id'] for x in r]))",
+                    str(database), MARKER,
+                ))
                 if captured:
                     break
                 time.sleep(0.25)
@@ -228,9 +243,16 @@ def run(root, binary, python, major, managed=False, universal=False):
             assert MARKER in cli("preview").stdout
             task = json.loads(cli("task", "create", "--title", "Release fixture").stdout)["id"]
             cli("record", "--type", "observation", "--task", task,
-                "--message", "fixture evidence", "--transcript-evidence", str(captured[0][0]))
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-                reference = db.execute("SELECT reference FROM event_evidence").fetchone()[0]
+                "--message", "fixture evidence", "--transcript-evidence", str(captured[0]))
+            reference = py(
+                "import sys; from memory import store; "
+                "c = store.connect(sys.argv[1]); "
+                "r = c.execute_read("
+                "'MATCH (e:Evidence {workspace_id: $ws}) RETURN e.reference AS ref LIMIT 1', "
+                "{'ws': c.workspace_id}); "
+                "c.close(); print(r[0]['ref'])",
+                str(database),
+            )
             server.evidence_probe = {"reference": reference, "task_id": task}
             evidence, _ = session(FOLLOWUP)
             messages = [message for request in evidence for message in request["messages"]]
@@ -259,15 +281,15 @@ def run(root, binary, python, major, managed=False, universal=False):
             assert database.is_file()
             assert "Automatic recall: disabled" in cli("privacy").stdout
             assert cli("preview").stdout.strip() == "No automatic memory block would be included."
-            backup = root / "private-snapshot.db"
+            backup = root / "private-snapshot.json"
             cli("backup", str(backup))
             assert cli("backup", str(backup), check=False).returncode == 2
-            restored = root / "restore-drill" / ".agent-memory" / "memory.db"
-            restored.parent.mkdir(parents=True)
-            shutil.copyfile(backup, restored)
-            with closing(sqlite3.connect(restored.as_uri() + "?mode=ro", uri=True)) as db:
-                assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-            assert MARKER in cli("preview", "--project", str(restored.parent.parent)).stdout
+            assert json.loads(backup.read_text(encoding="utf-8"))["format"] == "trace-neo4j-backup-v1"
+            restore_project = root / "restore-drill"
+            cli("restore", str(backup), "--project", str(restore_project))
+            restored = restore_project / ".agent-memory" / "store.json"
+            assert restored.is_file()
+            assert MARKER in cli("preview", "--project", str(restore_project)).stdout
             server.sent_evidence = False
             server.stale_evidence_tool = evidence_tool if major == 2 else None
             server.read_probe = None

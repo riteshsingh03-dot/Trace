@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 
 from mcp import ClientSession, StdioServerParameters
@@ -66,7 +67,8 @@ def test_typescript_config_changes_refresh_impact_and_mcp_agrees(tmp_path, capsy
 
     async def check_mcp():
         params = StdioServerParameters(command=sys.executable,
-                                       args=["-m", "trace_memory.native", "mcp", "mcp", str(root.resolve())])
+                                       args=["-m", "trace_memory.native", "mcp", "mcp", str(root.resolve())],
+                                       env=dict(os.environ))
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
             await session.initialize()
             reply = await session.call_tool("find_change_impact", {"target": target})

@@ -15,7 +15,7 @@ from trace_memory.cli import main
 @pytest.fixture
 def memory(tmp_path):
     project = tmp_path / "project"
-    db = project / ".agent-memory" / "memory.db"
+    db = project / ".agent-memory" / "store.json"
     with closing(store.connect(db)) as conn:
         store.init_schema(conn)
         yield project, db, conn
@@ -178,7 +178,10 @@ def test_evidence_reference_pages_are_bounded_redacted_and_project_scoped(memory
     secret = "ghp_" + "Ab9Z" * 9
     text = f"Legacy {secret}\n" + ('code "quoted" \\ fragment \U0001f9ea\n' * 140)
     with conn:
-        conn.execute("UPDATE transcript_messages SET content = ? WHERE id = ?", (text, raw))
+        conn.execute_write(
+            "MATCH (m:TranscriptMessage {uid: $uid}) SET m.content = $content",
+            {"uid": f"{conn.workspace_id}::{raw}", "content": text},
+        )
     first = event(conn, task, "prior", evidence=[{"type": "transcript", "message_id": raw}])
     replace = episodic.record_event(conn, type="decision", repo="fixture", task_id=task,
                                     payload={"supersedes": first, "message": "replacement"})
@@ -192,14 +195,17 @@ def test_evidence_reference_pages_are_bounded_redacted_and_project_scoped(memory
     assert len(second) <= evidence.MAX_RENDERED_CHARS and framed_record(second)["offset"] == record["next_offset"]
     with pytest.raises(ValueError, match="unavailable"):
         evidence.expand(conn, project, ref, task_id=other)
-    with closing(store.connect(tmp_path / "other.db")) as foreign:
+    with closing(store.connect(tmp_path / "other.store.json")) as foreign:
         store.init_schema(foreign)
         with pytest.raises(ValueError, match="unavailable"):
             evidence.expand(foreign, tmp_path, ref)
     assert main(["evidence", ref, "--task", task, "--project", str(project)]) == 0
     assert framed_record(capsys.readouterr().out)["reference"] == ref
     with conn:
-        conn.execute("UPDATE transcript_messages SET content = ? WHERE id = ?", ("x" * (64 * 1024 + 1), raw))
+        conn.execute_write(
+            "MATCH (m:TranscriptMessage {uid: $uid}) SET m.content = $content",
+            {"uid": f"{conn.workspace_id}::{raw}", "content": "x" * (64 * 1024 + 1)},
+        )
     assert framed_record(evidence.expand(conn, project, ref))["status"] == "too_large"
 
 
@@ -247,17 +253,17 @@ def test_phase2_evidence_upgrade_assigns_references_once(memory):
     task = task_library.create_task(conn, "Existing")["id"]
     msg = transcript.record_message(conn, role="user", session_id="s", content="old evidence")
     old = event(conn, task, "existing finding", evidence=[{"type": "transcript", "message_id": msg}])
-    conn.executescript("""
-        DROP TRIGGER assign_evidence_reference;
-        DROP INDEX idx_evidence_reference;
-        ALTER TABLE event_evidence DROP COLUMN reference;
-    """)
+    conn.execute_write(
+        "MATCH (ev:Evidence {workspace_id: $ws}) SET ev.reference = null "
+        "WITH ev MATCH (w:WorkspaceMeta {uid: $ws}) SET w.schema_version = 1",
+        {"ws": conn.workspace_id},
+    )
     store.ensure_evidence_schema(conn)
     (record,) = episodic.search_events(conn, task_id=task)
     assert record.id == old and record.evidence == [{"type": "transcript", "message_id": msg}]
+    assert len(record.evidence_refs) == 1 and record.evidence_refs[0].startswith("ev_")
     store.init_schema(conn)
     assert episodic.search_events(conn, task_id=task)[0].evidence_refs == record.evidence_refs
-    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")

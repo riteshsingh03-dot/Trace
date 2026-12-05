@@ -24,6 +24,7 @@ BANNED_PROMPT_TOKENS = [
     "get_git_history",
     "tree-sitter",
     "sqlite",
+    "neo4j",
     "fts",
     "evaluator",
     "task.yaml",
@@ -132,7 +133,7 @@ def test_b2_green(tmp_path, repo_root):
 
 def test_structural_facts(tmp_path, seeded_deps):
     deps_dir, _head = seeded_deps
-    db_path = tmp_path / "memory.db"
+    db_path = tmp_path / "store.json"
     stats = structural_mod.index_workspace(deps_dir, db_path)
     assert stats["symbols"] > 0
     conn = store_mod.connect(db_path)

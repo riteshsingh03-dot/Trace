@@ -85,7 +85,7 @@ def test_build_config_reference_points_at_run_db(tmp_path):
 
     from benchmark.runner import build_opencode_config_with_memory
 
-    db = tmp_path / "ws" / ".agent-memory" / "memory.db"
+    db = tmp_path / "ws" / ".agent-memory" / "store.json"
     repo = tmp_path / "ws"
     mcp_command = [
         sys.executable,

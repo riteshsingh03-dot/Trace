@@ -9,7 +9,6 @@ REAL_OPENCode_TEST = POSSIBLE
 from memory.opencode_service import default_opencode_db_path  # noqa: E402
 import re
 import json
-import sqlite3
 import subprocess
 import tempfile
 import time
@@ -34,6 +33,7 @@ def set_openai_api_key():
     yield
 
 
+from memory import store as store_mod
 from trace_memory import project as project_mod
 from memory import opencode_transparent as opencode_transparent_mod
 from tests.memory.test_real_opencode_blackbox import (
@@ -73,18 +73,24 @@ def _run_opencode_direct(project_path: Path, prompt: str, timeout: int = 150) ->
     return result
 
 
-def _query_trace_db(project_path: Path, sql: str, params: tuple = ()):
-    """Run a read query against the TRACE db with a guaranteed-closed connection.
-
-    The connection is closed before return and never escapes into test
-    frames: on Windows a lingering handle can be mirrored by supervisor
-    sidecar processes and break temporary-directory cleanup with WinError 32.
-    Note that `with sqlite3.connect(...)` alone does NOT close on exit.
-    """
+def _query_trace_db(
+    project_path: Path,
+    cypher: str,
+    params: dict | None = None,
+    *,
+    columns: tuple[str, ...] = (),
+) -> list[tuple]:
+    """Run a read Cypher query against the TRACE store with a guaranteed-closed handle."""
     trace_db = project_mod.db_path(project_path)
-    conn = sqlite3.connect(trace_db)
+    conn = store_mod.connect(trace_db)
     try:
-        return conn.execute(sql, params).fetchall()
+        query_params = {"ws": conn.workspace_id}
+        if params:
+            query_params.update(params)
+        rows = conn.execute_read(cypher, query_params)
+        if not columns:
+            return [tuple(row.values()) for row in rows]
+        return [tuple(row[col] for col in columns) for row in rows]
     finally:
         conn.close()
 
@@ -239,8 +245,10 @@ class TestRealOpenCodeCapture:
         # 6. Verify actual interaction content
         rows = _query_trace_db(
             temp_project,
-            "SELECT session_id, role, content FROM transcript_messages WHERE session_id = ? ORDER BY id",
-            (session_id,)
+            "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) "
+            "RETURN m.session_id AS session_id, m.role AS role, m.content AS content ORDER BY m.id ASC",
+            {"sid": session_id},
+            columns=("session_id", "role", "content"),
         )
         print(f"Captured messages: {len(rows)}")
         for row in rows:
@@ -267,8 +275,10 @@ class TestRealOpenCodeCapture:
         # in metadata), not by identical content.
         metadata_rows = _query_trace_db(
             temp_project,
-            "SELECT metadata FROM transcript_messages WHERE session_id = ?",
-            (session_id,)
+            "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) "
+            "RETURN m.metadata AS metadata",
+            {"sid": session_id},
+            columns=("metadata",),
         )
         seen_source_ids: set[str] = set()
         duplicate_sources: list[str] = []
@@ -336,8 +346,10 @@ class TestRealOpenCodeCapture:
         user_msgs_1 = [
             row[0] for row in _query_trace_db(
                 temp_project,
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id_1,)
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                "RETURN m.content AS content ORDER BY m.id ASC",
+                {"sid": session_id_1},
+                columns=("content",),
             )
         ]
         assert any("ALPHA_ONLY" in msg for msg in user_msgs_1), "Session 1 missing ALPHA_ONLY"
@@ -345,8 +357,10 @@ class TestRealOpenCodeCapture:
         user_msgs_2 = [
             row[0] for row in _query_trace_db(
                 temp_project,
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id_2,)
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                "RETURN m.content AS content ORDER BY m.id ASC",
+                {"sid": session_id_2},
+                columns=("content",),
             )
         ]
         assert any("BETA_ONLY" in msg for msg in user_msgs_2), "Session 2 missing BETA_ONLY"
@@ -396,8 +410,10 @@ class TestCrossSessionPersistence:
         user_msgs = [
             row[0] for row in _query_trace_db(
                 temp_project,
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id,)
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                "RETURN m.content AS content ORDER BY m.id ASC",
+                {"sid": session_id},
+                columns=("content",),
             )
         ]
         assert any("CLI_EXIT_TEST" in msg for msg in user_msgs), "CLI_EXIT_TEST not found"
@@ -457,8 +473,10 @@ class TestCrossSessionPersistence:
         user_msgs_1 = [
             row[0] for row in _query_trace_db(
                 temp_project,
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id_1,)
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                "RETURN m.content AS content ORDER BY m.id ASC",
+                {"sid": session_id_1},
+                columns=("content",),
             )
         ]
         assert any("RESTART_BEFORE_STOP" in msg for msg in user_msgs_1), "Session 1 content corrupted"
@@ -467,8 +485,10 @@ class TestCrossSessionPersistence:
         user_msgs_2 = [
             row[0] for row in _query_trace_db(
                 temp_project,
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id_2,)
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                "RETURN m.content AS content ORDER BY m.id ASC",
+                {"sid": session_id_2},
+                columns=("content",),
             )
         ]
         assert any("RESTART_DURING_STOP" in msg for msg in user_msgs_2), "Session 2 content missing"
@@ -508,8 +528,10 @@ class TestCrossSessionPersistence:
         user_msgs_before = [
             row[0] for row in _query_trace_db(
                 temp_project,
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id,)
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                "RETURN m.content AS content ORDER BY m.id ASC",
+                {"sid": session_id},
+                columns=("content",),
             )
         ]
         assert any("DEDUP_TEST_CONTENT" in msg for msg in user_msgs_before)
@@ -529,8 +551,10 @@ class TestCrossSessionPersistence:
         user_msgs_after = [
             row[0] for row in _query_trace_db(
                 temp_project,
-                "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                (session_id,)
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                "RETURN m.content AS content ORDER BY m.id ASC",
+                {"sid": session_id},
+                columns=("content",),
             )
         ]
         assert user_msgs_after == user_msgs_before, "Content changed after restart"
@@ -614,8 +638,10 @@ class TestProjectIsolation:
             user_msgs_1 = [
                 row[0] for row in _query_trace_db(
                     temp_project,
-                    "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                    (session_id_1,)
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                    "RETURN m.content AS content ORDER BY m.id ASC",
+                    {"sid": session_id_1},
+                    columns=("content",),
                 )
             ]
             assert any("PROJECT1_ONLY" in msg for msg in user_msgs_1), "Project 1 missing PROJECT1_ONLY"
@@ -623,8 +649,10 @@ class TestProjectIsolation:
             user_msgs_2 = [
                 row[0] for row in _query_trace_db(
                     project2,
-                    "SELECT content FROM transcript_messages WHERE session_id = ? AND role = 'user'",
-                    (session_id_2,)
+                    "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid, role: 'user'}) "
+                    "RETURN m.content AS content ORDER BY m.id ASC",
+                    {"sid": session_id_2},
+                    columns=("content",),
                 )
             ]
             assert any("PROJECT2_ONLY" in msg for msg in user_msgs_2), "Project 2 missing PROJECT2_ONLY"
@@ -632,8 +660,9 @@ class TestProjectIsolation:
             # Cross-check: project 1 session not in project 2 TRACE
             cross_count = _query_trace_db(
                 project2,
-                "SELECT COUNT(*) FROM transcript_messages WHERE session_id = ?",
-                (session_id_1,)
+                "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) RETURN count(m) AS c",
+                {"sid": session_id_1},
+                columns=("c",),
             )[0][0]
             assert cross_count == 0, "Cross-project leakage detected"
 

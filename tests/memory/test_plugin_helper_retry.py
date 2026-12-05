@@ -28,7 +28,7 @@ LABEL = "[TRACE PROJECT MEMORY"
 
 
 def _trace_db_with(tmp: Path, *, empty: bool) -> Path:
-    db = tmp / "memory.db"
+    db = tmp / "store.json"
     conn = store_mod.connect(db)
     store_mod.init_schema(conn)
     if not empty:

@@ -1,7 +1,5 @@
 """Structural memory tests: definitions, callers, search, bounds, persistence."""
 
-import sqlite3
-
 import pytest
 
 from memory import store as store_mod
@@ -12,7 +10,7 @@ from memory import structural as structural_mod
 def indexed_db(tmp_path, seeded_fixture):
     """Index the seeded toy fixture into a workspace-local-style DB."""
     fixture_dir, _head = seeded_fixture
-    db_path = tmp_path / ".agent-memory" / "memory.db"
+    db_path = tmp_path / ".agent-memory" / "store.json"
     stats = structural_mod.index_workspace(fixture_dir, db_path)
     assert stats["files"] == 8
     conn = store_mod.connect(db_path)
@@ -21,15 +19,26 @@ def indexed_db(tmp_path, seeded_fixture):
 
 
 def _dump(conn):
-    symbols = conn.execute(
-        "SELECT name, kind, file, line, signature FROM symbols"
-        " ORDER BY file, line, name"
-    ).fetchall()
-    rels = conn.execute(
-        "SELECT src, rel, dst, file, line FROM relationships"
-        " ORDER BY file, line, src, dst"
-    ).fetchall()
-    return [tuple(r) for r in symbols], [tuple(r) for r in rels]
+    ws = conn.workspace_id
+    symbols = [
+        (r["name"], r["kind"], r["file"], r["line"], r["signature"])
+        for r in conn.execute_read(
+            "MATCH (s:Symbol {workspace_id: $ws}) "
+            "RETURN s.name AS name, s.kind AS kind, s.file AS file, s.line AS line, s.signature AS signature "
+            "ORDER BY s.file, s.line, s.name",
+            {"ws": ws},
+        )
+    ]
+    rels = [
+        (r["src"], r["rel"], r["dst"], r["file"], r["line"])
+        for r in conn.execute_read(
+            "MATCH (r:UnresolvedRel {workspace_id: $ws}) "
+            "RETURN r.src AS src, r.rel AS rel, r.dst AS dst, r.file AS file, r.line AS line "
+            "ORDER BY r.file, r.line, r.src, r.dst",
+            {"ws": ws},
+        )
+    ]
+    return symbols, rels
 
 
 def test_known_definition(indexed_db):
@@ -90,10 +99,12 @@ def test_unknown_and_malformed_queries(indexed_db):
 
 def test_import_edges_recorded(indexed_db):
     conn, _db = indexed_db
-    rows = conn.execute(
-        "SELECT src, dst FROM relationships WHERE rel = 'imports'"
-    ).fetchall()
-    pairs = {(r[0], r[1]) for r in rows}
+    rows = conn.execute_read(
+        "MATCH (r:UnresolvedRel {workspace_id: $ws, rel: 'imports'}) "
+        "RETURN r.src AS src, r.dst AS dst",
+        {"ws": conn.workspace_id},
+    )
+    pairs = {(r["src"], r["dst"]) for r in rows}
     assert ("auth/login.py", "auth.tokens") in pairs
 
 
@@ -129,7 +140,7 @@ def test_class_and_module_level_call(tmp_path):
 def test_persistence_and_deterministic_reindex(tmp_path, seeded_fixture):
     """Proves rows survive close/reopen and reindexing is deterministic."""
     fixture_dir, _head = seeded_fixture
-    db_path = tmp_path / "memory.db"
+    db_path = tmp_path / "store.json"
     structural_mod.index_workspace(fixture_dir, db_path)
     conn = store_mod.connect(db_path)
     first = _dump(conn)
@@ -155,8 +166,8 @@ def test_workspace_local_dbs_do_not_leak(tmp_path, seeded_fixture):
     (other / "solo.py").write_text(
         "def lonely():\n    return 1\n", encoding="utf-8"
     )
-    db_a = tmp_path / "a.db"
-    db_b = tmp_path / "b.db"
+    db_a = tmp_path / "a.store.json"
+    db_b = tmp_path / "b.store.json"
     structural_mod.index_workspace(fixture_dir, db_a)
     structural_mod.index_workspace(other, db_b)
     conn_a = store_mod.connect(db_a)
@@ -171,17 +182,15 @@ def test_workspace_local_dbs_do_not_leak(tmp_path, seeded_fixture):
 
 
 def test_queries_parameterized_not_interpolated(tmp_path):
-    """A hostile name must not break SQL or return rows (no injection)."""
-    db_path = tmp_path / "inj.db"
+    """A hostile name must not break Cypher or return rows (no injection)."""
+    db_path = tmp_path / "inj.store.json"
     conn = store_mod.connect(db_path)
     try:
         store_mod.init_schema(conn)
         store_mod.insert_symbol(conn, "harmless", "function", "f.py", 1, "def harmless():")
-        conn.commit()
         hostile = "' OR '1'='1"
         assert store_mod.find_definition(conn, hostile) == []
         assert store_mod.find_callers(conn, hostile) == []
         assert isinstance(store_mod.search_symbols(conn, hostile), list)
-        assert sqlite3 is not None  # keeps the import meaningful
     finally:
         conn.close()

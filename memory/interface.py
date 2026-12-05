@@ -18,6 +18,7 @@ class MCPConfig:
     command: list[str] = field(default_factory=list)
     cwd: str | None = None
     tools: list[str] = field(default_factory=list)
+    env: dict[str, str] | None = None
 
 
 class MemoryBackend(ABC):

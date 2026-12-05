@@ -296,7 +296,7 @@ class OpenCodeCaptureService:
         self._v2: bool | None = None
         self._resolved_dirs: dict[str, str] = {}
         self._role_cache: dict = {}
-        self._batch_conn: sqlite3.Connection | None = None
+        self._batch_conn: store_mod.StoreHandle | None = None
 
         self._service_dir = self.project_path / SERVICE_DIR_NAME
         self._pid_file = self._service_dir / PID_FILE
@@ -314,7 +314,7 @@ class OpenCodeCaptureService:
             self.trace_db_path,
         )
 
-    def _trace_connection(self) -> sqlite3.Connection:
+    def _trace_connection(self) -> store_mod.StoreHandle:
         db = self.trace_db_path.absolute()
         root = self.project_path if db.is_relative_to(self.project_path) else db.parent.resolve()
         return store_mod.connect(store_mod.require_local_storage(root, db))
@@ -519,6 +519,7 @@ class OpenCodeCaptureService:
             vars(state).update(vars(self._prepare_state()))
         durable = (dict(state.cursors), set(state.processed), state.captured)
         trace = self._trace_connection()
+        trace.begin_batch()
         self._batch_conn = trace
         failure: CaptureError | None = None
         try:
@@ -1195,7 +1196,7 @@ def get_service(
     return OpenCodeCaptureService(
         project_path=project_path,
         opencode_db_path=opencode_db_path or default_opencode_db_path(),
-        trace_db_path=project_path / ".agent-memory" / "memory.db",
+        trace_db_path=project_path / store_mod.MEMORY_DIRNAME / store_mod.STORE_FILENAME,
         project_name=project_name or project_path.name,
         config=config or CaptureConfig(),
     )

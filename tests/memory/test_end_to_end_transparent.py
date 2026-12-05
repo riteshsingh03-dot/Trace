@@ -200,23 +200,30 @@ def test_end_to_end_transparent_capture(temp_project):
     
     # Step 4: Verify TRACE captured the session
     trace_db = project_mod.db_path(temp_project)
-    with closing(sqlite3.connect(trace_db)) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM transcript_messages WHERE session_id = ?", (session_id,))
-        rows = cursor.fetchall()
+    with closing(store_mod.connect(trace_db)) as conn:
+        rows = conn.execute_read(
+            "MATCH (m:TranscriptMessage {workspace_id: $ws, session_id: $sid}) "
+            "RETURN m.id AS id, m.session_id AS session_id, m.role AS role, "
+            "m.content AS content ORDER BY m.id ASC",
+            {"ws": conn.workspace_id, "sid": session_id},
+        )
         print(f"Transcript messages for session {session_id}: {len(rows)}", flush=True)
         for row in rows:
             print(f"  {row}", flush=True)
         # Should have captured user message, assistant response, and tool call
         assert len(rows) >= 2, f"Expected at least 2 transcript messages, got {len(rows)}"
         # Check for user message
-        user_msgs = [r for r in rows if r[2] == "user"]
+        user_msgs = [r for r in rows if r["role"] == "user"]
         assert len(user_msgs) >= 1, "User message not captured"
-        assert "quantum_banana" in user_msgs[0][3].lower()
-        
+        assert "quantum_banana" in user_msgs[0]["content"].lower()
+
         # Check for episodic event (memory tool call)
-        cursor.execute("SELECT * FROM events WHERE payload LIKE ?", ('%quantum tax is 42%',))
-        events = cursor.fetchall()
+        events = conn.execute_read(
+            "MATCH (e:Event {workspace_id: $ws}) "
+            "WHERE toLower(e.payload) CONTAINS 'quantum tax is 42' "
+            "RETURN e.id AS id",
+            {"ws": conn.workspace_id},
+        )
         assert len(events) >= 1, "Memory tool event not captured"
     
     # Step 5: Simulate monitor restart (user restarts OpenCode)

@@ -106,7 +106,12 @@ def test_context_prioritizes_linked_investigation_with_noise_and_supersession(tm
             episodic.record_event(conn, repo="fixture", type="observation", task_id=target,
                                   payload={"summary": "Same routine status"})
         with conn:
-            conn.execute("DELETE FROM transcript_messages WHERE id=?", (raw,))
+            conn.execute_write(
+                "MATCH (m:TranscriptMessage {uid: $m_uid}) "
+                "OPTIONAL MATCH (ev:Evidence {workspace_id: $ws})-[:ABOUT_TRANSCRIPT]->(m) "
+                "DETACH DELETE ev, m",
+                {"ws": conn.workspace_id, "m_uid": f"{conn.workspace_id}::{raw}"},
+            )
         result = session_context.get_session_start_context(db, task_id=target, query="Fix deliver_batch in dispatch.py")
         assert result["items"][0]["event_id"] == decision
         assert result["items"][0]["code"]["path"] == "dispatch.py"

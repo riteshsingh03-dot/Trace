@@ -29,14 +29,14 @@ Transparent capture starts with new activity after setup and is project-scoped. 
 ## Back up and upgrade
 
 ```text
-trace backup /path/to/private/trace-before-upgrade.db
+trace backup /path/to/private/trace-before-upgrade.json
 trace teardown opencode
 trace init
 trace setup opencode --transparent
 trace status
 ```
 
-Use a new destination in an existing private directory. The backup command takes a consistent SQLite snapshot, including committed data still in the write-ahead log. TRACE completes the snapshot in a temporary file and publishes it under the requested name. It refuses to overwrite an existing file. Keep a separate private copy of `opencode.json` if you need to restore its exact formatting or settings.
+Use a new destination in an existing private directory. The backup command exports a consistent JSON workspace snapshot (`trace-neo4j-backup-v1`), completing the snapshot in a temporary file and publishing it under the requested name. It refuses to overwrite an existing file. Keep a separate private copy of `opencode.json` if you need to restore its exact formatting or settings.
 
 Install the new package before the first command if your old version has no `trace backup` command. Take the backup before running `trace init` or setup against the existing project. Run teardown and close OpenCode before upgrading the local store. After setup, restart OpenCode and inspect task, event, transcript, and capture status.
 
@@ -44,7 +44,7 @@ Install the new package before the first command if your old version has no `tra
 
 Run `trace teardown opencode` before uninstalling the Python package. Teardown stops capture and removes recognized TRACE integration entries and plugins. The memory database, unrelated configuration, and disable markers remain. Current TRACE plugins and integration-managed MCP servers check the integration marker even while still loaded. Restart OpenCode to unload the plugin and refresh its tool list. If teardown reports a config it could not edit, remove only TRACE's entries by hand.
 
-Reset waits for the capture locks and leaves memory in place if capture cannot stop. It disables OpenCode injection and its managed MCP server until setup. It pauses enrolled native hosts until an explicit `trace service start --agent HOST`, even after `trace init`. To test a rollback, create an empty project and initialize it with the version you plan to restore. Place a copy of the pre-upgrade snapshot at `.agent-memory/memory.db` in that disposable project while TRACE and OpenCode are closed. Open the copy with the earlier version and verify its memory. Keep the upgraded database and the backup separate. Copying a live SQLite database file by itself can omit committed WAL data.
+Reset waits for the capture locks and leaves memory in place if capture cannot stop. It deletes the project's Neo4j workspace subgraph, disables OpenCode injection and its managed MCP server until setup, and pauses enrolled native hosts until an explicit `trace service start --agent HOST`, even after `trace init`. To test a rollback or backup snapshot, create an empty project and run `trace restore SNAPSHOT_PATH --project NEW_DIR` while TRACE and OpenCode are closed, then inspect its memory. Keep the active workspace and the backup snapshot separate.
 
 For CLI and MCP use, follow the supported versions in the [compatibility matrix](../README.md#compatibility-matrix). For benchmark evidence, see the [Phase 5 comparison protocol](../research/phase5/COMPARISON.md).
 

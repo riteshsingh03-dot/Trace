@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from contextlib import closing
@@ -67,7 +68,7 @@ def test_nested_cli_mcp_and_report(monorepo, capsys, monkeypatch):
     async def call():
         params = StdioServerParameters(command=sys.executable, args=[
             "-m", "trace_memory.native", "mcp", "mcp", str(nested),
-        ])
+        ], env=dict(os.environ))
         async with stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as session:
                 await session.initialize()

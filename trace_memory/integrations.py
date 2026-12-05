@@ -330,9 +330,7 @@ def _initialize(project: Path) -> None:
     db = require_local_db(project)
     if not db.is_file():
         db.parent.mkdir(mode=0o700, exist_ok=True)
-        # The file is private on POSIX. Windows uses the directory's inherited ACL.
-        fd = os.open(db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.close(fd)
+        store.ensure_store_file(db)
     with closing(store.connect(db)) as conn:
         store.init_schema(conn)
 
@@ -453,7 +451,11 @@ def cli(args) -> int:
     if action == "doctor":
         try:
             db = require_local_db(project)
-            results["memory"] = {"status": "present" if db.is_file() else "absent", "path": str(db)}
+            results["memory"] = {
+                "status": "present" if db.is_file() else "absent",
+                "path": str(db),
+                "neo4j": projects.neo4j_doctor_info(db if db.is_file() else None),
+            }
         except (OSError, ValueError, projects.TraceUserError) as exc:
             results["memory"] = {"status": "error", "detail": str(exc)}
 

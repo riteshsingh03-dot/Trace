@@ -24,15 +24,27 @@ LIVE_OPENCODE = os.environ.get("TRACE_LIVE_OPENCODE") == "1"
 
 
 def pytest_collection_modifyitems(config, items):
-    if LIVE_OPENCODE:
-        return
-    skip = pytest.mark.skip(
-        reason="real-OpenCode test: opt in with TRACE_LIVE_OPENCODE=1 "
-        "(runs against an isolated OpenCode data directory)"
-    )
+    skip_live = None
+    if not LIVE_OPENCODE:
+        skip_live = pytest.mark.skip(
+            reason="real-OpenCode test: opt in with TRACE_LIVE_OPENCODE=1 "
+            "(runs against an isolated OpenCode data directory)"
+        )
+    skip_neo4j = None
+    if os.environ.get("TRACE_SKIP_NEO4J") == "1":
+        skip_neo4j = pytest.mark.skip(reason="Neo4j tests skipped via TRACE_SKIP_NEO4J=1")
+
+    unit_dir = (REPO_ROOT / "tests" / "unit").resolve()
     for item in items:
-        if item.path.name in LIVE_OPENCODE_FILES or item.originalname in LIVE_OPENCODE_TESTS:
-            item.add_marker(skip)
+        in_unit = unit_dir in item.path.resolve().parents
+        if not in_unit:
+            item.add_marker(pytest.mark.neo4j)
+            if skip_neo4j is not None:
+                item.add_marker(skip_neo4j)
+        if skip_live is not None and (
+            item.path.name in LIVE_OPENCODE_FILES or item.originalname in LIVE_OPENCODE_TESTS
+        ):
+            item.add_marker(skip_live)
 
 
 _FAKE_OPENCODE_SCHEMA = """
@@ -128,3 +140,65 @@ def seeded_deps(repo_root: Path):
     deps_dir = repo_root / "fixtures" / "deps_repo"
     head = ensure_seeded_deps(deps_dir)
     return deps_dir, head
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_neo4j_workspaces(request):
+    """Remove every Neo4j workspace subgraph opened or created by a test."""
+    from memory import neo4j_store
+
+    opened: dict[str, Path] = {}
+    roots: set[Path] = set()
+
+    def _on_connect(workspace_id: str, store_path: Path) -> None:
+        opened[workspace_id] = store_path
+        roots.add(store_path.parent)
+
+    unregister = neo4j_store.register_connect_hook(_on_connect)
+    yield
+    unregister()
+
+    if "tmp_path" in request.fixturenames:
+        try:
+            tmp_val = request.getfixturevalue("tmp_path")
+            if isinstance(tmp_val, Path):
+                roots.add(tmp_val)
+        except Exception:
+            pass
+
+    for base in list(roots):
+        if not base.exists():
+            continue
+        try:
+            for manifest_file in base.rglob(neo4j_store.STORE_FILENAME):
+                try:
+                    data = neo4j_store.read_manifest(manifest_file, allow_empty=True)
+                    if data:
+                        opened.setdefault(data["workspace_id"], manifest_file)
+                except Exception:
+                    pass
+        except OSError:
+            pass
+
+    if not opened:
+        return
+    try:
+        cfg = neo4j_store.load_neo4j_config()
+        driver = neo4j_store.get_driver(cfg)
+        with driver.session(database=cfg.database) as session:
+            session.execute_write(
+                lambda tx: tx.run(
+                    "MATCH (n) WHERE n.workspace_id IN $ids DETACH DELETE n",
+                    {"ids": list(opened)},
+                ).consume()
+            )
+    except Exception:
+        pass
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _shutdown_neo4j_driver_pool():
+    yield
+    from memory import neo4j_store
+
+    neo4j_store.shutdown_drivers()

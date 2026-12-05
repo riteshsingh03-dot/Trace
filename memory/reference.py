@@ -1,10 +1,10 @@
-"""Reference memory backend: per-run local MCP server (Phase 4.2).
+"""Reference memory backend wrapping TRACE's Neo4j store via MCP stdio.
 
-Lifecycle per benchmark run: index the isolated workspace structurally into
-<workspace>/.agent-memory/memory.db, apply only the config's explicit
-preseed events, spawn one MCP server child, expose its tools. Teardown
-kills the child; reset additionally removes the database file. No shared
-state between runs by construction (fresh workspace + fresh database).
+Owns the single setup/reset/teardown seam for the benchmark engine: index the
+workspace into <workspace>/.agent-memory/store.json + Neo4j, apply only the
+config's explicit preseed events, spawn one MCP server child, expose its tools.
+Teardown kills the child; reset additionally removes workspace graph state and
+manifest. No shared state between runs by construction.
 """
 
 from __future__ import annotations
@@ -18,12 +18,12 @@ from memory import store as store_mod
 from memory import structural as structural_mod
 from memory.interface import MCPConfig, MemoryBackend
 
-MEMORY_DIRNAME = ".agent-memory"
-DB_FILENAME = "memory.db"
+MEMORY_DIRNAME = store_mod.MEMORY_DIRNAME
+STORE_FILENAME = store_mod.STORE_FILENAME
 
 
 def workspace_db_path(workspace: Path) -> Path:
-    return workspace.resolve() / MEMORY_DIRNAME / DB_FILENAME
+    return workspace.resolve() / MEMORY_DIRNAME / STORE_FILENAME
 
 
 class ReferenceBackend(MemoryBackend):
@@ -65,7 +65,8 @@ class ReferenceBackend(MemoryBackend):
             "--repo",
             str(ws),
         ]
-        bridge = bridge_mod.MCPBridgeSession(command, cwd=str(self._repo_root))
+        env = store_mod.mcp_environment()
+        bridge = bridge_mod.MCPBridgeSession(command, cwd=str(self._repo_root), env=env)
         bridge.start()  # raises MCPBridgeError -> runner records memory_setup_failed
         self._bridge = bridge
         self._db = db
@@ -74,6 +75,7 @@ class ReferenceBackend(MemoryBackend):
             command=command,
             cwd=str(self._repo_root),
             tools=[t.name for t in self._tools],
+            env=env,
         )
 
     def tool_definitions(self) -> list:
@@ -82,7 +84,15 @@ class ReferenceBackend(MemoryBackend):
 
     def reset(self) -> None:
         self.teardown()
-        if self._db is not None and self._db.exists():
+        if self._db is not None and self._db.is_file():
+            try:
+                conn = store_mod.connect(self._db)
+                try:
+                    store_mod.delete_workspace(conn)
+                finally:
+                    conn.close()
+            except Exception:  # noqa: BLE001 - best-effort Neo4j workspace cleanup
+                pass
             try:
                 self._db.unlink()
             except OSError:

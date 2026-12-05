@@ -1,12 +1,12 @@
 """Local project helpers for the ``trace`` CLI (daily-use layer).
 
-One project = one directory containing ``.agent-memory/memory.db``.
+One project = one directory containing ``.agent-memory/store.json``.
 The layout intentionally mirrors ``memory.reference`` (the benchmark
-backend), so a database created by ``trace init`` is the same artifact the
-reference backend and the MCP server operate on:
+backend), so a store manifest created by ``trace init`` is the same artifact
+the reference backend and the MCP server operate on:
 
-- ``<project>/.agent-memory/memory.db`` — SQLite + FTS5, created locally.
-- No network, no accounts, no telemetry. Everything stays on disk here.
+- ``<project>/.agent-memory/store.json`` — workspace manifest backed by local Neo4j 5.
+- No network accounts, no telemetry. Everything stays local.
 
 No benchmark imports: this module only uses ``memory.*``.
 """
@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import sys
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from memory import captured_outcomes, change_impact
@@ -35,10 +35,11 @@ from memory import opencode_capture as opencode_capture_mod
 from memory import opencode_transparent as opencode_transparent_mod
 from memory import opencode_service as opencode_service_mod
 
-# Must stay identical to memory.reference.MEMORY_DIRNAME / DB_FILENAME so the
-# CLI, the MCP server, and the benchmark backend share one database layout.
-MEMORY_DIRNAME = ".agent-memory"
-DB_FILENAME = "memory.db"
+# Must stay identical to memory.reference.MEMORY_DIRNAME / STORE_FILENAME so the
+# CLI, the MCP server, and the benchmark backend share one workspace layout.
+MEMORY_DIRNAME = store_mod.MEMORY_DIRNAME
+STORE_FILENAME = store_mod.STORE_FILENAME
+DB_FILENAME = STORE_FILENAME
 TRANSCRIPT_FILENAMES = ("opencode_transcript.jsonl", "transcript.jsonl")
 
 
@@ -77,7 +78,7 @@ def resolve_project(path: str | Path | None) -> Path:
 
 
 def db_path(project: Path) -> Path:
-    return project.resolve() / MEMORY_DIRNAME / DB_FILENAME
+    return project.resolve() / MEMORY_DIRNAME / STORE_FILENAME
 
 
 def memory_dir(project: Path) -> Path:
@@ -85,7 +86,7 @@ def memory_dir(project: Path) -> Path:
 
 
 def is_initialized(project: Path) -> bool:
-    return db_path(project).exists()
+    return db_path(project).is_file()
 
 
 def require_local_db(project: Path) -> Path:
@@ -93,15 +94,28 @@ def require_local_db(project: Path) -> Path:
 
 
 def require_db(project: Path) -> Path:
-    """Return the database path or raise a helpful error (exit 2)."""
+    """Return the workspace store manifest path or raise a helpful error (exit 2)."""
     db = require_local_db(project)
-    if not db.exists():
+    if not db.is_file():
         raise TraceUserError(
             f"no TRACE memory here: {project}",
-            "this project has no .agent-memory/memory.db yet.",
+            f"this project has no {MEMORY_DIRNAME}/{STORE_FILENAME} yet.",
             f"Run 'trace init \"{project}\"' first to create local memory.",
         )
+    try:
+        store_mod.read_manifest(db, allow_empty=True)
+    except store_mod.StoreManifestError as exc:
+        raise TraceUserError(
+            f"corrupt TRACE store manifest: {db}",
+            str(exc),
+            f"Repair {db} or run 'trace restore' / 'trace reset' and re-initialize.",
+        ) from exc
     return db
+
+
+def neo4j_doctor_info(store_path: Path | None = None) -> dict[str, Any]:
+    """Return read-only Neo4j connectivity and schema readiness for trace doctor."""
+    return store_mod.check_connection(store_path)
 
 
 def init_project(project: Path) -> dict:
@@ -112,7 +126,14 @@ def init_project(project: Path) -> dict:
     """
     project = project.resolve()
     db = db_path(project)
-    stats = structural_mod.index_workspace(project, db)
+    try:
+        stats = structural_mod.index_workspace(project, db)
+    except store_mod.StoreManifestError as exc:
+        raise TraceUserError(
+            f"corrupt TRACE store manifest: {db}",
+            str(exc),
+            f"Repair {db} or run 'trace reset' and re-initialize.",
+        ) from exc
     return {
         "project": str(project),
         "db": str(db),
@@ -122,12 +143,7 @@ def init_project(project: Path) -> dict:
 
 
 def ensure_structural_memory(project: Path) -> dict:
-    """Ensure structural memory exists and is fresh.
-
-    - If no memory.db: creates it and builds structural index
-    - If memory exists but stale: rebuilds structural index
-    - If fresh: returns status without rebuilding
-    """
+    """Ensure structural memory exists and is fresh."""
     return structural_mod.ensure_structural_memory(project)
 
 
@@ -139,33 +155,42 @@ def index_project(project: Path) -> dict:
     return {"project": str(project), "db": str(db_path(project)), **stats}
 
 
-def memory_counts(conn: sqlite3.Connection) -> dict:
-    symbols = conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
-    relationships = conn.execute("SELECT COUNT(*) FROM relationships").fetchone()[0]
-    files = conn.execute("SELECT COUNT(DISTINCT file) FROM symbols").fetchone()[0]
-    events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-    transcripts = conn.execute("SELECT COUNT(*) FROM transcript_messages").fetchone()[0]
+def memory_counts(conn: Any) -> dict:
+    ws = conn.workspace_id
+    rows = conn.execute_read(
+        "CALL { MATCH (s:Symbol {workspace_id: $ws}) RETURN count(s) AS symbols, count(DISTINCT s.file) AS files } "
+        "CALL { MATCH (r:UnresolvedRel {workspace_id: $ws}) RETURN count(r) AS relationships } "
+        "CALL { MATCH (e:Event {workspace_id: $ws}) RETURN count(e) AS events } "
+        "CALL { MATCH (m:TranscriptMessage {workspace_id: $ws}) RETURN count(m) AS transcripts } "
+        "RETURN files, symbols, relationships, events, transcripts",
+        {"ws": ws},
+    )
+    if not rows:
+        return {"files": 0, "symbols": 0, "relationships": 0, "events": 0, "transcripts": 0}
+    row = rows[0]
     return {
-        "files": files,
-        "symbols": symbols,
-        "relationships": relationships,
-        "events": events,
-        "transcripts": transcripts,
+        "files": int(row["files"]),
+        "symbols": int(row["symbols"]),
+        "relationships": int(row["relationships"]),
+        "events": int(row["events"]),
+        "transcripts": int(row["transcripts"]),
     }
 
 
-def _events_by_type(conn: sqlite3.Connection) -> dict[str, int]:
-    rows = conn.execute(
-        "SELECT type, COUNT(*) FROM events GROUP BY type ORDER BY type"
-    ).fetchall()
-    return {row[0]: row[1] for row in rows}
+def _events_by_type(conn: Any) -> dict[str, int]:
+    rows = conn.execute_read(
+        "MATCH (e:Event {workspace_id: $ws}) RETURN e.type AS type, count(e) AS c ORDER BY type",
+        {"ws": conn.workspace_id},
+    )
+    return {row["type"]: int(row["c"]) for row in rows}
 
 
-def _events_by_source(conn: sqlite3.Connection) -> dict[str, int]:
-    rows = conn.execute(
-        "SELECT source, COUNT(*) FROM events GROUP BY source ORDER BY source"
-    ).fetchall()
-    return {row[0]: row[1] for row in rows}
+def _events_by_source(conn: Any) -> dict[str, int]:
+    rows = conn.execute_read(
+        "MATCH (e:Event {workspace_id: $ws}) RETURN e.source AS source, count(e) AS c ORDER BY source",
+        {"ws": conn.workspace_id},
+    )
+    return {row["source"]: int(row["c"]) for row in rows}
 
 
 def privacy_info(project: Path) -> dict:
@@ -184,12 +209,16 @@ def privacy_info(project: Path) -> dict:
     disabled = os.path.lexists(marker)
     test_capture = False
     if initialized:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-            table = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'test_capture_policy'"
-            ).fetchone()
-            if table:
-                test_capture = db.execute("SELECT 1 FROM test_capture_policy WHERE id = 1").fetchone() is not None
+        try:
+            with closing(store_mod.connect(database, read_only=True)) as db:
+                test_capture = bool(
+                    db.execute_read(
+                        "MATCH (p:CapturePolicy {uid: $uid}) RETURN p.enabled_since_ms AS ms LIMIT 1",
+                        {"uid": f"{db.workspace_id}::policy"},
+                    )
+                )
+        except store_mod.StoreError:
+            test_capture = False
     capture = opencode_service_mod.get_service(project)
     capture.check_storage_paths()
     pause_file = project / opencode_service_mod.SERVICE_DIR_NAME / opencode_service_mod.DISABLED_FILE
@@ -290,7 +319,7 @@ def task_database(project: Path):
         conn.close()
 
 
-def task_details(conn: sqlite3.Connection, task_id: str, limit: int) -> dict:
+def task_details(conn: Any, task_id: str, limit: int) -> dict:
     store_mod.ensure_evidence_schema(conn)
     task = task_library.get_task(conn, task_id)
     task["events"] = [event.as_record() for event in episodic_mod.search_events(conn, task_id=task_id, limit=limit)]
@@ -309,7 +338,7 @@ def invalidate_context_cache(project: Path) -> bool:
     return True
 
 
-def bind_task_session(project: Path, conn: sqlite3.Connection, task_id: str, session_id: str) -> dict:
+def bind_task_session(project: Path, conn: Any, task_id: str, session_id: str) -> dict:
     result = task_library.bind_session(conn, task_id, session_id)
     if not invalidate_context_cache(project):
         result["restart_opencode_to_refresh"] = True
@@ -399,8 +428,7 @@ def find_definitions(project: Path, name: str, limit: int = 10) -> list[dict]:
 def code_graph(project: Path, node_id: str | None, name: str | None, limit: int, offset: int) -> dict:
     project = project.resolve()
     ensure_structural_memory(project)
-    with closing(store_mod.connect(require_db(project))) as conn:
-        conn.execute("BEGIN")
+    with closing(store_mod.connect(require_db(project), read_only=True)) as conn:
         result = entity_graph.query(conn, node_id, name, limit, offset)
         if "node" in result:
             from memory import entity_history
@@ -412,8 +440,7 @@ def code_graph(project: Path, node_id: str | None, name: str | None, limit: int,
 def code_impact(project: Path, target: str, depth: int, limit: int) -> dict:
     project = project.resolve()
     ensure_structural_memory(project)
-    with closing(store_mod.connect(require_db(project))) as conn:
-        conn.execute("BEGIN")
+    with closing(store_mod.connect(require_db(project), read_only=True)) as conn:
         return change_impact.query(conn, target, depth, limit)
 
 
@@ -421,8 +448,7 @@ def callers_page(project: Path, name: str, limit: int = 10, offset: int = 0,
                  *, include_unresolved: bool = False) -> dict:
     project = project.resolve()
     structural_mod.ensure_structural_memory(project)
-    with closing(store_mod.connect(require_db(project))) as conn:
-        conn.execute("BEGIN")
+    with closing(store_mod.connect(require_db(project), read_only=True)) as conn:
         return entity_graph.callers(conn, name, limit, offset, include_unresolved=include_unresolved)
 
 
@@ -720,38 +746,35 @@ def mcp_config_json(project: Path) -> str:
 
 
 def backup_project(project: Path, destination: Path) -> Path:
-    """Publish a complete SQLite snapshot at a new filename."""
-    import os
+    """Publish a portable JSON snapshot (trace-neo4j-backup-v1) at a new filename."""
     import tempfile
-    import time
-    from contextlib import closing
 
     source = require_db(project)
     target = destination.expanduser().absolute()
-    deadline = time.monotonic() + 30
-
-    def check_progress(_status: int, _remaining: int, _total: int) -> None:
-        if time.monotonic() > deadline:
-            raise TimeoutError("backup exceeded 30 seconds")
-
     staged = None
     try:
         if os.path.lexists(target):
             raise FileExistsError("destination already exists")
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".trace-backup-", delete=False) as file:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with closing(store_mod.connect(source, read_only=True)) as conn:
+            snapshot = store_mod.export_workspace_snapshot(conn)
+        payload = json.dumps(snapshot, indent=2, sort_keys=True) + "\n"
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent, prefix=".trace-backup-", mode="w", encoding="utf-8", delete=False
+        ) as file:
             staged = Path(file.name)
-        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
-            with closing(sqlite3.connect(staged)) as dst:
-                src.backup(dst, pages=256, progress=check_progress)
+            file.write(payload)
+        if os.name == "posix":
+            os.chmod(staged, 0o600)
         if os.name == "nt":
-            os.rename(staged, target)  # Windows rename refuses an existing target.
+            os.rename(staged, target)
         else:
-            os.link(staged, target)  # Publish without clobbering a concurrent writer.
-    except (OSError, sqlite3.Error) as exc:
+            os.link(staged, target)
+    except (OSError, store_mod.StoreError, ValueError) as exc:
         raise TraceUserError(
             f"could not back up to {target}",
             str(exc),
-            "Use a new filename in a private local directory. Stop capture and retry if the database is busy.",
+            "Use a new filename in a private local directory and ensure Neo4j is running.",
         ) from exc
     finally:
         if staged is not None:
@@ -759,8 +782,61 @@ def backup_project(project: Path, destination: Path) -> Path:
     return target
 
 
+def restore_project(source: Path, project: Path) -> dict:
+    """Import a portable TRACE backup JSON snapshot into a project under a fresh workspace_id."""
+    project = project.resolve()
+    snap_path = source.expanduser().resolve()
+    if not snap_path.is_file():
+        raise TraceUserError(
+            f"backup file not found: {snap_path}",
+            "restore requires an existing TRACE JSON backup file.",
+            "Pass the path created by 'trace backup <file>'.",
+        )
+    try:
+        snapshot = store_mod.validate_snapshot(json.loads(snap_path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, store_mod.StoreError) as exc:
+        raise TraceUserError(
+            f"invalid TRACE backup file: {snap_path}",
+            str(exc),
+            "Provide a snapshot exported with 'trace backup'.",
+        ) from exc
+
+    db = require_local_db(project)
+    if db.is_file():
+        try:
+            with closing(store_mod.connect(db)) as old_conn:
+                store_mod.delete_workspace(old_conn)
+        except store_mod.StoreError:
+            pass
+    db.parent.mkdir(parents=True, exist_ok=True)
+    fresh_manifest = {
+        "version": 1,
+        "backend": "neo4j",
+        "workspace_id": uuid4().hex,
+        "schema_version": store_mod.SCHEMA_VERSION,
+    }
+    store_mod.write_manifest(db, fresh_manifest)
+    try:
+        with closing(store_mod.connect(db)) as conn:
+            store_mod.import_workspace_snapshot(conn, snapshot)
+    except (OSError, ValueError, store_mod.StoreError) as exc:
+        raise TraceUserError(
+            f"could not restore TRACE memory into {project}",
+            str(exc),
+            "Ensure Neo4j is reachable and re-run 'trace restore'.",
+        ) from exc
+    return {
+        "project": str(project),
+        "db": str(db),
+        "workspace_id": fresh_manifest["workspace_id"],
+        "restored": True,
+        "events": len(snapshot.get("events") or ()),
+        "transcripts": len(snapshot.get("transcript_messages") or ()),
+    }
+
+
 def reset_project(project: Path) -> dict:
-    """Delete local TRACE memory for one project after capture has stopped."""
+    """Delete local TRACE memory (and its Neo4j workspace subgraph) after capture has stopped."""
     import shutil
 
     from memory.opencode_files import atomic_write_text, integration_marker, require_local_paths
@@ -789,12 +865,18 @@ def reset_project(project: Path) -> dict:
                 require_local_paths(project, mem, db, marker)
                 native.pause_enrolled_hosts(project)
                 atomic_write_text(marker, "disabled by TRACE reset\n")
+                if db.is_file():
+                    try:
+                        with closing(store_mod.connect(db)) as conn:
+                            store_mod.delete_workspace(conn)
+                    except store_mod.StoreManifestError:
+                        pass
                 if not mem.exists():
                     return {"project": str(project), "removed": False, "service": service}
                 shutil.rmtree(mem, ignore_errors=False)
             finally:
                 lock.release()
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, store_mod.StoreError) as exc:
         raise TraceUserError("could not reset project memory", str(exc),
                              "Wait for capture or memory access to stop and run reset again.") from exc
     return {"project": str(project), "removed": True, "db_was": str(db), "service": service}

@@ -177,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Assemble TRACE user-channel memory")
-    parser.add_argument("--db", required=True, help="TRACE memory.db path")
+    parser.add_argument("--db", required=True, help="TRACE store.json path")
     parser.add_argument("--opencode-db", required=True, help="OpenCode opencode.db path")
     parser.add_argument("--project-dir", required=True, help="Project directory to resolve")
     parser.add_argument("--session-id", default=None, help="Current session id (from the hook)")

@@ -9,6 +9,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from memory import store as store_mod
 from memory import structural as structural_mod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -33,6 +34,7 @@ def _session_params(db_path: Path, root: Path) -> StdioServerParameters:
         command=sys.executable,
         args=["-m", "memory.mcp_server", "--db", str(db_path), "--root", str(root)],
         cwd=str(REPO_ROOT),
+        env=store_mod.mcp_environment(),
     )
 
 
@@ -63,7 +65,7 @@ async def _exercise(db_path: Path, root: Path) -> dict:
 def test_mcp_stdio_round_trip(tmp_path, seeded_fixture):
     """Proves server start -> schemas -> bounded results -> clean shutdown."""
     fixture_dir, _head = seeded_fixture
-    db_path = tmp_path / ".agent-memory" / "memory.db"
+    db_path = tmp_path / ".agent-memory" / "store.json"
     structural_mod.index_workspace(fixture_dir, db_path)
 
     async def bounded():
@@ -110,7 +112,7 @@ def test_core_profile_exposes_only_the_core_tools(tmp_path):
     import subprocess
     import sys
 
-    db = tmp_path / "memory.db"
+    db = tmp_path / "store.json"
     db.touch()
     code = ("import asyncio, sys; from memory import mcp_server as m\n"
             "m.server.run = lambda: print(sorted(t.name for t in asyncio.run(m.server.list_tools())))\n"

@@ -31,7 +31,7 @@ def test_install_and_doctor_flag_stageable_and_tracked_nested_memory(tmp_path, c
     with excludes.open("a", encoding="utf-8") as handle:
         handle.write("\n/nested/.agent-memory/\n/nested/.trace-service/\n")
     assert project.gitignore_hint(child) is None
-    local_git(tmp_path, "add", "-f", "--", "nested/.agent-memory/memory.db")
+    local_git(tmp_path, "add", "-f", "--", "nested/.agent-memory/store.json")
     assert cli.main(["doctor", "--agent", "codex", "--project", str(child)]) == 0
     assert "already tracked or staged" in json.loads(capsys.readouterr().out)["git_privacy"]["detail"]
 
@@ -67,13 +67,13 @@ def test_project_commands_reject_a_shared_memory_file(tmp_path, capsys, monkeypa
 
     monkeypatch.chdir(other)
     for args in (["context", "architecture decision"], ["init"], ["find", "entrypoint"],
-                 ["privacy"], ["backup", str(tmp_path / "borrowed.db")]):
+                 ["privacy"], ["backup", str(tmp_path / "borrowed.json")]):
         assert cli.main(args) == 2
         output = capsys.readouterr()
         assert "regular project-local files" in output.err
         assert "Private fixture" not in output.out
         assert original.read_bytes() == snapshot
-    assert not (tmp_path / "borrowed.db").exists()
+    assert not (tmp_path / "borrowed.json").exists()
 
     recalled = message_context.get_message_start_context(
         borrowed, opencode_db_path=tmp_path / "unused.db", project_dir=other,

@@ -5,11 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
-import sqlite3
 import subprocess
 import sys
 import threading
-from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -119,9 +117,18 @@ def run(root: Path, python: Path, codex: Path, claude: Path) -> dict:
         finally:
             server.shutdown()
             thread.join()
-    db = project / ".agent-memory" / "memory.db"
-    with closing(sqlite3.connect(db)) as conn:
-        rows = conn.execute("SELECT session_id, role, content FROM transcript_messages ORDER BY id").fetchall()
+    db = project / ".agent-memory" / "store.json"
+    assert db.is_file(), db
+    rows = json.loads(command(
+        str(python), "-I", "-c",
+        "import sys, json; from memory import store; "
+        "c = store.connect(sys.argv[1]); "
+        "r = c.execute_read('MATCH (m:TranscriptMessage {workspace_id: $ws}) "
+        "RETURN m.session_id AS session_id, m.role AS role, m.content AS content ORDER BY m.id ASC', "
+        "{'ws': c.workspace_id}); "
+        "c.close(); print(json.dumps([(x['session_id'], x['role'], x['content']) for x in r]))",
+        str(db),
+    ))
     for host in ("codex", "claude"):
         assert any(session.startswith(host + ":") and role == "assistant" and REPLY in text
                    for session, role, text in rows), rows

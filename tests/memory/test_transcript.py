@@ -10,7 +10,7 @@ FIXED_TS = "2026-03-01T10:00:00+00:00"
 
 @pytest.fixture()
 def conn(tmp_path):
-    db_path = tmp_path / ".agent-memory" / "memory.db"
+    db_path = tmp_path / ".agent-memory" / "store.json"
     handle = store_mod.connect(db_path)
     store_mod.init_schema(handle)
     yield handle
@@ -93,7 +93,7 @@ def test_search_bounded(conn):
 
 
 def test_persistence_across_reopen(tmp_path):
-    db_path = tmp_path / "memory.db"
+    db_path = tmp_path / "store.json"
     handle = store_mod.connect(db_path)
     store_mod.init_schema(handle)
     _record(handle)

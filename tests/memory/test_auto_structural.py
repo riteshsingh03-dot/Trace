@@ -59,12 +59,18 @@ class TestFreshRepositoryAutoInit:
 
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            symbols = conn.execute("SELECT name, kind FROM symbols").fetchall()
+            symbols = conn.execute_read(
+                "MATCH (s:Symbol {workspace_id: $ws}) RETURN s.name AS name, s.kind AS kind",
+                {"ws": conn.workspace_id},
+            )
             names = {row["name"] for row in symbols}
             assert "login" in names
             assert "validate" in names
 
-            rels = conn.execute("SELECT src, rel, dst FROM relationships").fetchall()
+            rels = conn.execute_read(
+                "MATCH (r:UnresolvedRel {workspace_id: $ws}) RETURN r.src AS src, r.rel AS rel, r.dst AS dst",
+                {"ws": conn.workspace_id},
+            )
             # login calls validate
             calls = [(r["src"], r["dst"]) for r in rels if r["rel"] == "calls"]
             assert ("login", "validate") in calls
@@ -100,7 +106,10 @@ class TestUnchangedRepositoryNoRebuild:
 
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            count = conn.execute("SELECT COUNT(*) FROM symbols WHERE name = 'hello'").fetchone()[0]
+            count = conn.execute_read(
+                "MATCH (s:Symbol {workspace_id: $ws, name: 'hello'}) RETURN count(s) AS c",
+                {"ws": conn.workspace_id},
+            )[0]["c"]
             assert count == 1, f"Expected 1 hello symbol, got {count}"
         finally:
             conn.close()
@@ -129,7 +138,10 @@ class TestNewFileAutoRefresh:
 
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            symbols = conn.execute("SELECT name FROM symbols").fetchall()
+            symbols = conn.execute_read(
+                "MATCH (s:Symbol {workspace_id: $ws}) RETURN s.name AS name",
+                {"ws": conn.workspace_id},
+            )
             names = {row["name"] for row in symbols}
             assert "new_func" in names
         finally:
@@ -161,7 +173,7 @@ class TestModifiedFileAutoRefresh:
 
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            sig = conn.execute("SELECT signature FROM symbols WHERE name = 'add'").fetchone()
+            sig = store_mod.find_definition(conn, "add")[0]
             assert "c=0" in sig["signature"]
         finally:
             conn.close()
@@ -187,7 +199,10 @@ class TestDeletedFileAutoRefresh:
 
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            symbols = conn.execute("SELECT name FROM symbols").fetchall()
+            symbols = conn.execute_read(
+                "MATCH (s:Symbol {workspace_id: $ws}) RETURN s.name AS name",
+                {"ws": conn.workspace_id},
+            )
             names = {row["name"] for row in symbols}
             assert "obsolete" not in names
             assert "keep" in names
@@ -224,7 +239,13 @@ class TestGitTreeChangeDetection:
 
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            names = {r["name"] for r in conn.execute("SELECT name FROM symbols").fetchall()}
+            names = {
+                r["name"]
+                for r in conn.execute_read(
+                    "MATCH (s:Symbol {workspace_id: $ws}) RETURN s.name AS name",
+                    {"ws": conn.workspace_id},
+                )
+            }
             assert "v2" in names
             assert "v1" not in names
         finally:
@@ -245,7 +266,7 @@ class TestRestartPersistence:
         # Simulate restart by creating new connection
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            symbols = conn.execute("SELECT name FROM symbols WHERE name = 'hello'").fetchall()
+            symbols = store_mod.find_definition(conn, "hello")
             assert len(symbols) == 1
         finally:
             conn.close()
@@ -274,7 +295,13 @@ class TestProjectIsolation:
         # Check project A only has func_a
         conn_a = store_mod.connect(project_mod.db_path(project_a))
         try:
-            names_a = {r["name"] for r in conn_a.execute("SELECT name FROM symbols").fetchall()}
+            names_a = {
+                r["name"]
+                for r in conn_a.execute_read(
+                    "MATCH (s:Symbol {workspace_id: $ws}) RETURN s.name AS name",
+                    {"ws": conn_a.workspace_id},
+                )
+            }
             assert "func_a" in names_a
             assert "func_b" not in names_a
         finally:
@@ -283,7 +310,13 @@ class TestProjectIsolation:
         # Check project B only has func_b
         conn_b = store_mod.connect(project_mod.db_path(project_b))
         try:
-            names_b = {r["name"] for r in conn_b.execute("SELECT name FROM symbols").fetchall()}
+            names_b = {
+                r["name"]
+                for r in conn_b.execute_read(
+                    "MATCH (s:Symbol {workspace_id: $ws}) RETURN s.name AS name",
+                    {"ws": conn_b.workspace_id},
+                )
+            }
             assert "func_b" in names_b
             assert "func_a" not in names_b
         finally:
@@ -305,7 +338,7 @@ class TestNonGitRepositoryFallback:
         # Should work without git
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            symbols = conn.execute("SELECT name FROM symbols WHERE name = 'hello'").fetchall()
+            symbols = store_mod.find_definition(conn, "hello")
             assert len(symbols) == 1
         finally:
             conn.close()
@@ -332,7 +365,13 @@ class TestNonGitRepositoryFallback:
 
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            names = {r["name"] for r in conn.execute("SELECT name FROM symbols").fetchall()}
+            names = {
+                r["name"]
+                for r in conn.execute_read(
+                    "MATCH (s:Symbol {workspace_id: $ws}) RETURN s.name AS name",
+                    {"ws": conn.workspace_id},
+                )
+            }
             assert "v2" in names
             assert "v1" not in names
         finally:
@@ -393,9 +432,7 @@ class TestProductWorkflow:
         # Verify updated structure
         conn = store_mod.connect(project_mod.db_path(project))
         try:
-            sig = conn.execute(
-                "SELECT signature FROM symbols WHERE name = 'validate'"
-            ).fetchone()
+            sig = store_mod.find_definition(conn, "validate")[0]
             assert "strict=False" in sig["signature"]
         finally:
             conn.close()

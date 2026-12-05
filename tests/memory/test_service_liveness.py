@@ -53,7 +53,7 @@ def _service(project: Path) -> OpenCodeCaptureService:
     return OpenCodeCaptureService(
         project_path=project,
         opencode_db_path=project / "opencode.db",
-        trace_db_path=project / ".agent-memory" / "memory.db",
+        trace_db_path=project / ".agent-memory" / "store.json",
         project_name=project.name,
         config=CaptureConfig(),
     )
@@ -227,8 +227,14 @@ def test_bad_tool_arguments_do_not_wedge_capture(tmp_path):
     for bad in ({"symbol": 123}, {"name": ["a"]}, {"symbol": "   "}, {"file": 5}):
         service._persist_memory_tool_event("s", "find_definition", bad, "out", "error", source_id=str(bad))
     conn = store_mod.connect(project_mod.db_path(project))
-    assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 4
-    conn.close()
+    try:
+        rows = conn.execute_read(
+            "MATCH (e:Event {workspace_id: $ws}) RETURN count(e) AS c",
+            {"ws": conn.workspace_id},
+        )
+        assert rows[0]["c"] == 4
+    finally:
+        conn.close()
 
 
 def test_stop_waits_for_a_capture_lock_even_without_pid(tmp_path, monkeypatch):

@@ -7,9 +7,9 @@ FTS5 for search, bounded results, deterministic ordering.
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from typing import Any
 
 from memory import redact as redact_mod
 from memory import store as store_mod
@@ -17,14 +17,12 @@ from memory import store as store_mod
 ROLES = frozenset({"user", "assistant", "system", "tool"})
 DECISION_WORDS = ("approved", "agreed", "decided", "decision", "must", "never", "requires")
 
-_ACTIVE_EVIDENCE = """NOT EXISTS (
-    SELECT 1 FROM event_evidence retired
-    WHERE retired.transcript_id = tm.id AND retired.event_id IN (SELECT value FROM json_each(?))
-    AND NOT EXISTS (
-        SELECT 1 FROM event_evidence active
-        WHERE active.transcript_id = tm.id AND active.event_id NOT IN (SELECT value FROM json_each(?))
-    )
-)"""
+_ACTIVE_EVIDENCE = (
+    "NOT ("
+    "  EXISTS { MATCH (retired:Event {workspace_id: $ws})-[:HAS_EVIDENCE]->(:Evidence {workspace_id: $ws})-[:ABOUT_TRANSCRIPT]->(node) WHERE retired.id IN $exclude_superseded } "
+    "  AND NOT EXISTS { MATCH (active:Event {workspace_id: $ws})-[:HAS_EVIDENCE]->(:Evidence {workspace_id: $ws})-[:ABOUT_TRANSCRIPT]->(node) WHERE NOT active.id IN $exclude_superseded }"
+    ")"
+)
 
 
 @dataclass(frozen=True)
@@ -84,68 +82,86 @@ def validate_message(
     }
 
 
-def record_message(conn: sqlite3.Connection, autocommit: bool = True, **fields) -> int:
-    """Validate, persist, and index one transcript message; return its id.
-
-    ``source_id`` is the stable identity of the upstream record (an OpenCode
-    part/message/session id). When present, recording the same source twice is
-    a no-op: the second call returns the existing row's id instead of
-    inserting a duplicate. This makes replay after an interrupted capture
-    safe even when the monitor's ROWID cursor has rolled back.
-
-    Without a ``source_id`` the call behaves as before and always inserts,
-    because nothing can distinguish a genuine repeat from a replay.
-    ``autocommit=False`` leaves the transaction open for a caller that batches.
-    """
+def record_message(conn: Any, autocommit: bool = True, **fields) -> int:
+    """Validate, persist, and index one transcript message; return its id."""
     msg = validate_message(**fields)
-    values = (msg["session_id"], msg["role"], msg["content"], msg["timestamp"], msg["metadata_text"])
-    columns = "session_id, role, content, timestamp, metadata"
-    if msg["source_id"] is None:
-        # Plain insert: also works on databases not yet migrated.
-        cursor = conn.execute(
-            f"INSERT INTO transcript_messages ({columns}) VALUES (?, ?, ?, ?, ?)", values
+    ws = conn.workspace_id
+    src = msg["source_id"]
+    ws_src = f"{ws}::{src}" if src else None
+
+    if ws_src is not None:
+        if conn.batch_state is not None and ws_src in conn.batch_state.transcript_sources:
+            return conn.batch_state.transcript_sources[ws_src]
+        existing = conn.execute_read(
+            "MATCH (m:TranscriptMessage {ws_source_id: $ws_src}) RETURN m.id AS id LIMIT 1",
+            {"ws_src": ws_src},
         )
-    else:
-        cursor = conn.execute(
-            f"INSERT INTO transcript_messages ({columns}, source_id) VALUES (?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(source_id) WHERE source_id IS NOT NULL AND source_id <> '' DO NOTHING",
-            (*values, msg["source_id"]),
-        )
-    if cursor.rowcount == 0:
-        # Already recorded from this source. Return the existing id.
-        row = conn.execute(
-            "SELECT id FROM transcript_messages WHERE source_id = ?", (msg["source_id"],)
-        ).fetchone()
-        return row[0]
-    msg_id = cursor.lastrowid
-    store_mod.index_memory_text(
-        conn, "transcript_messages_fts", "session_id, role, content",
-        (
-            msg_id,
-            msg["session_id"],
-            msg["role"],
-            msg["content"],
-        ), aliases=store_mod.has_search_aliases(conn, "transcript_messages_fts"),
+        if existing:
+            return int(existing[0]["id"])
+
+    msg_id = conn.next_id("message")
+    meta = msg["metadata"] if isinstance(msg["metadata"], dict) else {}
+    pt = meta.get("part_type")
+    part_type = str(pt) if pt is not None else ""
+    incomplete = bool(meta.get("incomplete"))
+    aliases = store_mod._identifier_aliases(msg["session_id"], msg["role"], msg["content"])
+    word_splits = store_mod._snake_splits(msg["session_id"], msg["role"], msg["content"])
+
+    if conn.batch_state is not None:
+        conn.batch_state.transcripts[msg_id] = {
+            "id": msg_id,
+            "session_id": msg["session_id"],
+            "role": msg["role"],
+            "content": msg["content"],
+            "timestamp": msg["timestamp"],
+            "metadata": msg["metadata_text"],
+            "source_id": src,
+        }
+        if ws_src is not None:
+            conn.batch_state.transcript_sources[ws_src] = msg_id
+
+    conn.execute_write(
+        "CREATE (m:TranscriptMessage {"
+        "uid: $uid, workspace_id: $ws, id: $id, session_id: $session_id, role: $role, "
+        "content: $content, timestamp: $timestamp, metadata: $metadata, "
+        "part_type: $part_type, incomplete: $incomplete, aliases: $aliases, word_splits: $word_splits, "
+        "source_id: $source_id, ws_source_id: $ws_source_id})",
+        {
+            "uid": f"{ws}::{msg_id}",
+            "ws": ws,
+            "id": msg_id,
+            "session_id": msg["session_id"],
+            "role": msg["role"],
+            "content": msg["content"],
+            "timestamp": msg["timestamp"],
+            "metadata": msg["metadata_text"],
+            "part_type": part_type,
+            "incomplete": incomplete,
+            "aliases": aliases,
+            "word_splits": word_splits,
+            "source_id": src,
+            "ws_source_id": ws_src,
+        },
     )
-    if autocommit:
+    if autocommit and conn.in_transaction:
         conn.commit()
     return msg_id
 
 
-def _row_to_message(row: sqlite3.Row) -> TranscriptMessage:
+def _row_to_message(row: dict[str, Any]) -> TranscriptMessage:
     return TranscriptMessage(
-        id=row["id"],
+        id=int(row["id"]),
         session_id=row["session_id"],
         role=row["role"],
         content=row["content"],
         timestamp=row["timestamp"],
         metadata=json.loads(row["metadata"]),
-        search_tier=row["search_tier"] if "search_tier" in row.keys() else 0,
+        search_tier=int(row.get("search_tier") or 0),
     )
 
 
 def search_messages(
-    conn: sqlite3.Connection,
+    conn: Any,
     *,
     session_id: str | None = None,
     role: str | None = None,
@@ -159,84 +175,89 @@ def search_messages(
     natural: bool = False,
     conversation_only: bool = False,
 ) -> list[TranscriptMessage]:
-    """Narrow bounded retrieval.
-
-    Without a text query results are insertion-ordered. With one, the best
-    match comes first and newer messages break ties. Query terms match
-    literally; an unusable query raises store.SearchQueryError.
-    """
+    """Narrow bounded retrieval."""
     if role is not None and role not in ROLES:
         raise ValueError(f"unknown role filter {role!r}; expected one of {sorted(ROLES)}")
 
-    clauses: list[str] = []
-    params: list = []
+    ws = conn.workspace_id
+    clauses: list[str] = ["node.workspace_id = $ws"]
+    params: dict[str, Any] = {"ws": ws}
     if conversation_only:
-        clauses.append("tm.role IN ('user', 'assistant')")
+        clauses.append("node.role IN ['user', 'assistant']")
     if exclude_superseded and store_mod.has_evidence_schema(conn):
-        ids = json.dumps(exclude_superseded)
         clauses.append(_ACTIVE_EVIDENCE)
-        params.extend((ids, ids))
+        params["exclude_superseded"] = [int(x) for x in exclude_superseded]
     if session_id is not None:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id must be a non-empty string or None")
-        clauses.append("tm.session_id = ?")
-        params.append(session_id.strip())
+        clauses.append("node.session_id = $session_id")
+        params["session_id"] = session_id.strip()
     if role is not None:
-        clauses.append("tm.role = ?")
-        params.append(role)
+        clauses.append("node.role = $role")
+        params["role"] = role
     if task_id is not None:
         if unassigned_only:
             raise ValueError("task_id and unassigned_only are mutually exclusive")
         if not store_mod.has_session_bindings(conn):
             return []
-        clauses.append(f"tm.session_id IN ({_BOUND_SESSIONS} AND task_sessions.task_id = ?)")
-        params.append(task_id)
+        clauses.append(_BOUND_SESSION_FILTER)
+        params["task_uid"] = f"{ws}::{task_id}"
     elif unassigned_only and store_mod.has_session_bindings(conn):
         clauses.append(_UNASSIGNED_SESSION)
     if exclude_session_id is not None:
-        clauses.append("tm.session_id <> ?")
-        params.append(exclude_session_id)
-    join = ""
-    tier, ranking = "0", ()
-    order = "tm.id"
+        clauses.append("node.session_id <> $exclude_session_id")
+        params["exclude_session_id"] = exclude_session_id
+
+    bounded_limit = store_mod.clamp_limit(limit)
+    where_expr = " AND ".join(clauses)
     if query is not None and query.strip():
-        join = " JOIN transcript_messages_fts ON transcript_messages_fts.rowid = tm.id"
-        clauses.append("transcript_messages_fts MATCH ?")
-        match, tier, ranking = store_mod.fts_search(
-            query, "transcript_messages_fts", natural=natural,
+        cues = store_mod.fts_query(" OR ".join(DECISION_WORDS)) if decision_only else None
+        plan = store_mod.fts_search(
+            query,
+            "transcript_messages_fts",
+            natural=natural,
             aliases=store_mod.search_aliases(conn, "transcript_messages_fts", natural=natural),
+            required_content_query=cues,
         )
-        if decision_only:
-            cues = store_mod.fts_query(" OR ".join(DECISION_WORDS))
-            match = f"({match}) AND content : ({cues})"
-        params.append(match)
-        order = "search_tier, bm25(transcript_messages_fts), tm.id DESC"
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    try:
-        rows = conn.execute(
-            f"SELECT tm.id, tm.session_id, tm.role, tm.content, tm.timestamp, tm.metadata, {tier} AS search_tier"
-            f" FROM transcript_messages tm{join} {where} ORDER BY {order} LIMIT ?",
-            (*ranking, *params, store_mod.clamp_limit(limit)),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        raise store_mod.SearchQueryError(f"transcript search failed: {exc}") from exc
+        rows = store_mod.query_fulltext_nodes(
+            conn,
+            plan,
+            where_clause=where_expr,
+            return_clause=(
+                "node.id AS id, node.session_id AS session_id, node.role AS role, "
+                "node.content AS content, node.timestamp AS timestamp, node.metadata AS metadata"
+            ),
+            params=params,
+            limit=bounded_limit,
+            extra_order_by="node.id DESC",
+        )
+    else:
+        params["limit"] = bounded_limit
+        rows = conn.execute_read(
+            f"MATCH (node:TranscriptMessage {{workspace_id: $ws}}) WHERE {where_expr} "
+            "RETURN node.id AS id, node.session_id AS session_id, node.role AS role, "
+            "node.content AS content, node.timestamp AS timestamp, node.metadata AS metadata, 0 AS search_tier "
+            "ORDER BY node.id ASC LIMIT $limit",
+            params,
+        )
     return [_row_to_message(row) for row in rows]
 
 
 def get_session_messages(
-    conn: sqlite3.Connection,
+    conn: Any,
     session_id: str,
     limit: int = 50,
 ) -> list[TranscriptMessage]:
     """Retrieve all messages for a session, ordered by insertion (deterministic)."""
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("session_id must be a non-empty string")
-    rows = conn.execute(
-        "SELECT id, session_id, role, content, timestamp, metadata"
-        " FROM transcript_messages"
-        " WHERE session_id = ? ORDER BY id LIMIT ?",
-        (session_id.strip(), store_mod.clamp_limit(limit)),
-    ).fetchall()
+    rows = conn.execute_read(
+        "MATCH (tm:TranscriptMessage {workspace_id: $ws, session_id: $sid}) "
+        "RETURN tm.id AS id, tm.session_id AS session_id, tm.role AS role, "
+        "tm.content AS content, tm.timestamp AS timestamp, tm.metadata AS metadata "
+        "ORDER BY tm.id ASC LIMIT $limit",
+        {"ws": conn.workspace_id, "sid": session_id.strip(), "limit": store_mod.clamp_limit(limit)},
+    )
     return [_row_to_message(row) for row in rows]
 
 
@@ -245,83 +266,94 @@ NON_CONVERSATIONAL_PART_TYPES = ("step-finish", "step-start", "tool", "reasoning
 
 
 def get_recent_conversation(
-    conn: sqlite3.Connection,
+    conn: Any,
     session_id: str,
     limit: int = 10,
     *,
     exclude_superseded: list[int] | None = None,
 ) -> list[TranscriptMessage]:
-    """The newest ``limit`` user/assistant messages of a session, oldest first.
-
-    Status rows captured from OpenCode (``step-finish`` reasons such as
-    "tool-calls"/"stop", step markers) are excluded in SQL so they can never
-    use up the budget, including rows stored by older capture versions.
-    Text from an abandoned turn (``metadata.incomplete``) stays searchable
-    but is never offered as conversation: it can stop mid-sentence.
-    """
+    """The newest ``limit`` user/assistant messages of a session, oldest first."""
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("session_id must be a non-empty string")
-    placeholders = ", ".join("?" for _ in NON_CONVERSATIONAL_PART_TYPES)
+    ws = conn.workspace_id
+    params: dict[str, Any] = {
+        "ws": ws,
+        "sid": session_id.strip(),
+        "non_conv": list(NON_CONVERSATIONAL_PART_TYPES),
+        "limit": store_mod.clamp_limit(limit),
+    }
     active_clause = ""
-    retired = ()
     if exclude_superseded and store_mod.has_evidence_schema(conn):
         active_clause = f" AND {_ACTIVE_EVIDENCE}"
-        retired = (json.dumps(exclude_superseded),) * 2
-    rows = conn.execute(
-        "SELECT id, session_id, role, content, timestamp, metadata"
-        " FROM transcript_messages tm"
-        " WHERE session_id = ? AND role IN ('user', 'assistant')"
-        " AND trim(content) <> ''"
-        " AND COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata END,"
-        f" '$.part_type'), '') NOT IN ({placeholders})"
-        " AND NOT COALESCE(json_extract(CASE WHEN json_valid(metadata) THEN metadata END,"
-        " '$.incomplete'), 0)"
-        f"{active_clause} ORDER BY id DESC LIMIT ?",
-        (session_id.strip(), *NON_CONVERSATIONAL_PART_TYPES, *retired, store_mod.clamp_limit(limit)),
-    ).fetchall()
+        params["exclude_superseded"] = [int(x) for x in exclude_superseded]
+    rows = conn.execute_read(
+        "MATCH (node:TranscriptMessage {workspace_id: $ws, session_id: $sid}) "
+        "WHERE node.role IN ['user', 'assistant'] "
+        "AND trim(node.content) <> '' "
+        "AND NOT coalesce(node.part_type, '') IN $non_conv "
+        "AND NOT coalesce(node.incomplete, false) "
+        f"{active_clause} "
+        "RETURN node.id AS id, node.session_id AS session_id, node.role AS role, "
+        "node.content AS content, node.timestamp AS timestamp, node.metadata AS metadata "
+        "ORDER BY node.id DESC LIMIT $limit",
+        params,
+    )
     return [_row_to_message(row) for row in reversed(rows)]
 
 
-def session_parent(conn: sqlite3.Connection, session_id: str) -> str | None:
+def session_parent(conn: Any, session_id: str) -> str | None:
     """Parent session id recorded at capture time (subagent sessions), if any."""
-    row = conn.execute(
-        "SELECT metadata FROM transcript_messages WHERE session_id = ? AND role = 'system'"
-        " AND source_id = ? LIMIT 1",
-        (session_id, f"session:{session_id}"),
-    ).fetchone()
-    if not row:
+    rows = conn.execute_read(
+        "MATCH (tm:TranscriptMessage {ws_source_id: $ws_src}) "
+        "WHERE tm.session_id = $sid AND tm.role = 'system' "
+        "RETURN tm.metadata AS metadata LIMIT 1",
+        {"ws_src": f"{conn.workspace_id}::session:{session_id}", "sid": session_id},
+    )
+    if not rows:
         return None
     try:
-        meta = json.loads(row[0])
+        meta = json.loads(rows[0]["metadata"])
     except (TypeError, ValueError):
         return None
     parent = meta.get("parent_id") if isinstance(meta, dict) else None
     return parent or None
 
 
-_BOUND_SESSIONS = (
-    "SELECT marker.session_id FROM task_sessions"
-    " JOIN transcript_messages AS marker ON marker.id = task_sessions.transcript_id"
-    " WHERE marker.source_id = ('session:' || marker.session_id)"
+_BOUND_SESSION_FILTER = (
+    "EXISTS { "
+    "  MATCH (marker:TranscriptMessage {workspace_id: $ws, session_id: node.session_id, role: 'system'})"
+    "-[:BOUND_TO_TASK]->(:Task {uid: $task_uid}) "
+    "  WHERE marker.source_id = 'session:' + node.session_id "
+    "}"
 )
-_UNASSIGNED_SESSION = f"tm.session_id NOT IN ({_BOUND_SESSIONS})"
+_UNASSIGNED_SESSION = (
+    "NOT EXISTS { "
+    "  MATCH (marker:TranscriptMessage {workspace_id: $ws, session_id: node.session_id})"
+    "-[:BOUND_TO_TASK]->(:Task {workspace_id: $ws}) "
+    "  WHERE marker.source_id = 'session:' + node.session_id "
+    "}"
+)
 
 
-def list_sessions(conn: sqlite3.Connection, limit: int = 50, *, unassigned_only: bool = False) -> list[dict]:
+def list_sessions(conn: Any, limit: int = 50, *, unassigned_only: bool = False) -> list[dict]:
     """List distinct session_ids with message counts, newest first."""
+    ws = conn.workspace_id
     where = f" WHERE {_UNASSIGNED_SESSION}" if unassigned_only and store_mod.has_session_bindings(conn) else ""
-    rows = conn.execute(
-        "SELECT session_id, COUNT(*) as count, MAX(timestamp) as last_activity"
-        f" FROM transcript_messages tm{where}"
-        " GROUP BY session_id"
-        # Timestamps have one-second precision; ties go to the latest insert.
-        " ORDER BY last_activity DESC, MAX(id) DESC"
-        " LIMIT ?",
-        (store_mod.clamp_limit(limit),),
-    ).fetchall()
+    rows = conn.execute_read(
+        f"MATCH (node:TranscriptMessage {{workspace_id: $ws}}){where} "
+        "WITH node.session_id AS session_id, count(node) AS count, "
+        "max(node.timestamp) AS last_activity, max(node.id) AS max_id "
+        "RETURN session_id, count, last_activity "
+        "ORDER BY last_activity DESC, max_id DESC LIMIT $limit",
+        {"ws": ws, "limit": store_mod.clamp_limit(limit)},
+    )
     return [dict(row) for row in rows]
 
 
-def count_messages(conn: sqlite3.Connection) -> int:
+def count_messages(conn: Any) -> int:
     """Total transcript message count."""
-    return conn.execute("SELECT COUNT(*) FROM transcript_messages").fetchone()[0]
+    rows = conn.execute_read(
+        "MATCH (tm:TranscriptMessage {workspace_id: $ws}) RETURN count(tm) AS c",
+        {"ws": conn.workspace_id},
+    )
+    return int(rows[0]["c"]) if rows else 0

@@ -214,41 +214,145 @@ def _parse(path: str, source: bytes, suffix: str) -> Fragment:
 
 
 def _publish_legacy(conn, fragments, hashes, reparsed, links):
-    versions = {row[0]: (row[1], row[2]) for row in conn.execute(
-        "SELECT file, parser_version, source_hash FROM structural_fragments"
-    )}
-    existing = {row[0] for row in conn.execute(
-        "SELECT file FROM indexed_code_files UNION SELECT file FROM symbols UNION SELECT file FROM relationships"
-    )}
+    ws = conn.workspace_id
+    versions = {
+        row["file"]: (int(row["parser_version"]), row["source_hash"])
+        for row in conn.execute_read(
+            "MATCH (f:StructuralFragment {workspace_id: $ws}) "
+            "RETURN f.file AS file, f.parser_version AS parser_version, f.source_hash AS source_hash",
+            {"ws": ws},
+        )
+    }
+    existing = {
+        row["file"]
+        for row in conn.execute_read(
+            "CALL { "
+            "  MATCH (f:IndexedFile {workspace_id: $ws}) RETURN f.file AS file "
+            "  UNION "
+            "  MATCH (s:Symbol {workspace_id: $ws}) RETURN s.file AS file "
+            "  UNION "
+            "  MATCH (r:UnresolvedRel {workspace_id: $ws}) RETURN r.file AS file "
+            "} RETURN file",
+            {"ws": ws},
+        )
+    }
     updated = {path for path, digest in hashes.items() if versions.get(path) != (PARSER_VERSION, digest)
                or path not in existing or path in reparsed}
-    affected = [(path,) for path in sorted(updated | (existing - fragments.keys()))]
+    affected = sorted(updated | (existing - fragments.keys()))
     if affected:
-        conn.executemany("DELETE FROM symbols WHERE file=?", affected)
-        conn.executemany("DELETE FROM relationships WHERE file=?", affected)
-        conn.executemany("INSERT INTO symbols(name,kind,file,line,signature) VALUES(?,?,?,?,?)", (
-            (name, kind, path, line, signature) for path in sorted(updated)
-            for name, kind, line, signature in fragments[path].symbols
-        ))
-        conn.executemany("INSERT INTO relationships(src,rel,dst,file,line) VALUES(?,?,?,?,?)", (
-            (source or path, kind, target, path, line) for path in sorted(updated)
-            for source, kind, target, line in fragments[path].relationships
-        ))
+        conn.execute_write(
+            "UNWIND $files AS file MATCH (s:Symbol {workspace_id: $ws, file: file}) DETACH DELETE s",
+            {"ws": ws, "files": affected},
+        )
+        conn.execute_write(
+            "UNWIND $files AS file MATCH (r:UnresolvedRel {workspace_id: $ws, file: file}) DETACH DELETE r",
+            {"ws": ws, "files": affected},
+        )
+        store_mod.insert_symbols_batch(
+            conn,
+            [
+                (name, kind, path, line, signature)
+                for path in sorted(updated)
+                for name, kind, line, signature in fragments[path].symbols
+            ],
+        )
+        store_mod.insert_relationships_batch(
+            conn,
+            [
+                (source or path, kind, target, path, line)
+                for path in sorted(updated)
+                for source, kind, target, line in fragments[path].relationships
+            ],
+        )
         store_mod.rebuild_fts(conn)
-    previous = {tuple(row) for row in conn.execute("SELECT * FROM code_links")}
-    conn.executemany(
-        "DELETE FROM code_links WHERE (source_file,target_file,kind,source_line,target_symbol,target_line)=(?,?,?,?,?,?)",
-        sorted(previous - links),
-    )
-    indexed = {row[0] for row in conn.execute("SELECT file FROM indexed_code_files")}
-    conn.executemany("DELETE FROM indexed_code_files WHERE file=?", ((path,) for path in indexed - fragments.keys()))
-    conn.executemany("INSERT INTO indexed_code_files(file) VALUES (?)", ((path,) for path in fragments.keys() - indexed))
-    conn.executemany("INSERT INTO code_links VALUES (?,?,?,?,?,?)", sorted(links - previous))
-    conn.executemany("DELETE FROM structural_fragments WHERE file=?", ((path,) for path in versions.keys() - fragments.keys()))
-    conn.executemany("""
-        INSERT INTO structural_fragments VALUES (?,?,?,?) ON CONFLICT(file) DO UPDATE SET
-        parser_version=excluded.parser_version, source_hash=excluded.source_hash, payload=excluded.payload
-    """, ((path, PARSER_VERSION, hashes[path], fragments[path].encode()) for path in sorted(updated)))
+    previous = {
+        (
+            row["source_file"],
+            row["target_file"],
+            row["kind"],
+            int(row["source_line"]),
+            row["target_symbol"],
+            int(row["target_line"]),
+        )
+        for row in conn.execute_read(
+            "MATCH (l:CodeLink {workspace_id: $ws}) "
+            "RETURN l.source_file AS source_file, l.target_file AS target_file, l.kind AS kind, "
+            "l.source_line AS source_line, l.target_symbol AS target_symbol, l.target_line AS target_line",
+            {"ws": ws},
+        )
+    }
+    removed_links = [
+        f"{ws}::{sf}::{tf}::{kind}::{int(sl)}::{tsym or ''}::{int(tl or 0)}"
+        for sf, tf, kind, sl, tsym, tl in sorted(previous - links)
+    ]
+    if removed_links:
+        conn.execute_write(
+            "UNWIND $uids AS uid MATCH (l:CodeLink {uid: uid}) DETACH DELETE l",
+            {"uids": removed_links},
+        )
+    indexed = {
+        row["file"]
+        for row in conn.execute_read(
+            "MATCH (f:IndexedFile {workspace_id: $ws}) RETURN f.file AS file",
+            {"ws": ws},
+        )
+    }
+    drop_indexed = sorted(indexed - fragments.keys())
+    if drop_indexed:
+        conn.execute_write(
+            "UNWIND $files AS file MATCH (f:IndexedFile {workspace_id: $ws, file: file}) DETACH DELETE f",
+            {"ws": ws, "files": drop_indexed},
+        )
+    add_indexed = sorted(fragments.keys() - indexed)
+    if add_indexed:
+        conn.execute_write(
+            "UNWIND $rows AS row CREATE (f:IndexedFile {uid: row.uid, workspace_id: $ws, file: row.file})",
+            {"ws": ws, "rows": [{"uid": f"{ws}::{f}", "file": f} for f in add_indexed]},
+        )
+    added_links = [
+        {
+            "uid": f"{ws}::{sf}::{tf}::{kind}::{int(sl)}::{tsym or ''}::{int(tl or 0)}",
+            "source_file": sf,
+            "target_file": tf,
+            "kind": kind,
+            "source_line": int(sl),
+            "target_symbol": tsym or "",
+            "target_line": int(tl or 0),
+        }
+        for sf, tf, kind, sl, tsym, tl in sorted(links - previous)
+    ]
+    if added_links:
+        conn.execute_write(
+            "UNWIND $rows AS row "
+            "CREATE (l:CodeLink {uid: row.uid, workspace_id: $ws, source_file: row.source_file, "
+            "target_file: row.target_file, kind: row.kind, source_line: row.source_line, "
+            "target_symbol: row.target_symbol, target_line: row.target_line})",
+            {"ws": ws, "rows": added_links},
+        )
+    drop_frags = sorted(versions.keys() - fragments.keys())
+    if drop_frags:
+        conn.execute_write(
+            "UNWIND $files AS file MATCH (f:StructuralFragment {workspace_id: $ws, file: file}) DETACH DELETE f",
+            {"ws": ws, "files": drop_frags},
+        )
+    upsert_frags = [
+        {
+            "uid": f"{ws}::{path}",
+            "file": path,
+            "parser_version": PARSER_VERSION,
+            "source_hash": hashes[path],
+            "payload": fragments[path].encode(),
+        }
+        for path in sorted(updated)
+    ]
+    if upsert_frags:
+        conn.execute_write(
+            "UNWIND $rows AS row "
+            "MERGE (f:StructuralFragment {uid: row.uid}) "
+            "SET f.workspace_id = $ws, f.file = row.file, f.parser_version = row.parser_version, "
+            "f.source_hash = row.source_hash, f.payload = row.payload",
+            {"ws": ws, "rows": upsert_frags},
+        )
 
 
 def index_workspace(root: Path, db_path: Path) -> dict:
@@ -260,9 +364,14 @@ def index_workspace(root: Path, db_path: Path) -> dict:
     conn = store_mod.connect(db_path)
     try:
         store_mod.init_schema(conn)
-        cache = {row["file"]: (row["source_hash"], row["payload"]) for row in conn.execute(
-            "SELECT file, source_hash, payload FROM structural_fragments WHERE parser_version=?", (PARSER_VERSION,)
-        )}
+        cache = {
+            row["file"]: (row["source_hash"], bytes(row["payload"]))
+            for row in conn.execute_read(
+                "MATCH (f:StructuralFragment {workspace_id: $ws, parser_version: $pv}) "
+                "RETURN f.file AS file, f.source_hash AS source_hash, f.payload AS payload",
+                {"ws": conn.workspace_id, "pv": PARSER_VERSION},
+            )
+        }
         fragments, hashes, reparsed = {}, {}, set()
         observed: dict[str, str | None] = {}
         for name in files:
@@ -293,7 +402,6 @@ def index_workspace(root: Path, db_path: Path) -> dict:
         links = code_graph.legacy_links(resolutions)
         nodes, edges, unresolved = entity_graph.build(list(files), fragments, packages, resolutions)
         with conn:
-            conn.execute("BEGIN IMMEDIATE")
             if _fingerprint(root, source_files.inventory(root)) != fingerprint:
                 raise ValueError("source files changed during indexing; rerun TRACE")
             _publish_legacy(conn, fragments, hashes, reparsed, links)
@@ -316,13 +424,17 @@ def get_current_fingerprint(project_root: Path) -> dict:
 def is_structural_fresh(project_root: Path) -> bool:
     """Check if structural memory is up to date."""
     project_root = project_root.resolve()
-    db = project_root / ".agent-memory" / "memory.db"
+    db = project_root / store_mod.MEMORY_DIRNAME / store_mod.STORE_FILENAME
     store_mod.require_local_storage(project_root, db)
-    if not db.exists():
+    if not db.is_file():
         return False
-    conn = store_mod.connect(db)
+    conn = store_mod.connect(db, read_only=True)
     try:
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_nodes'").fetchone():
+        has_graph = conn.execute_read(
+            "MATCH (n:CodeNode {workspace_id: $ws}) RETURN n.id AS id LIMIT 1",
+            {"ws": conn.workspace_id},
+        )
+        if not has_graph:
             return False
         stored = store_mod.get_structural_fingerprint(conn)
         return bool(stored and get_current_fingerprint(project_root)["file_mtimes"] == stored["file_mtimes"])
@@ -333,9 +445,9 @@ def is_structural_fresh(project_root: Path) -> bool:
 def ensure_structural_memory(project_root: Path) -> dict:
     """Ensure structural memory exists and is fresh. Auto-create or refresh as needed."""
     project_root = project_root.resolve()
-    db = project_root / ".agent-memory" / "memory.db"
+    db = project_root / store_mod.MEMORY_DIRNAME / store_mod.STORE_FILENAME
 
-    if not db.exists():
+    if not db.is_file():
         # Fresh project - create and index
         return index_workspace(project_root, db)
 

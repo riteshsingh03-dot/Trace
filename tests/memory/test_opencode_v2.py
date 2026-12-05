@@ -78,8 +78,14 @@ def env(tmp_path):
 
 def _rows(project):
     conn = store_mod.connect(project_mod.db_path(project))
-    rows = [(r["role"], r["content"]) for r in conn.execute(
-        "SELECT role, content FROM transcript_messages WHERE role <> 'system' ORDER BY id")]
+    rows = [
+        (r["role"], r["content"])
+        for r in conn.execute_read(
+            "MATCH (tm:TranscriptMessage {workspace_id: $ws}) WHERE tm.role <> 'system' "
+            "RETURN tm.role AS role, tm.content AS content ORDER BY tm.id",
+            {"ws": conn.workspace_id},
+        )
+    ]
     conn.close()
     return rows
 
@@ -153,8 +159,10 @@ def test_v2_captures_terminal_shell_parts_without_copying_output(env):
         assert events[0].payload["counts"] == {"passed": 3}
         assert all(event.task_id is None and len(event.evidence) == 1 for event in events)
         for index, event in enumerate(events, 1):
-            row = conn.execute("SELECT content, metadata FROM transcript_messages WHERE id = ?",
-                               (event.evidence[0]["message_id"],)).fetchone()
+            row = conn.execute_read(
+                "MATCH (tm:TranscriptMessage {uid: $uid}) RETURN tm.content AS content, tm.metadata AS metadata",
+                {"uid": f"{conn.workspace_id}::{event.evidence[0]['message_id']}"},
+            )[0]
             assert json.loads(row["metadata"])["upstream_tool_id"] == f"call-{index}"
             assert "private stdout" not in row["content"]
 

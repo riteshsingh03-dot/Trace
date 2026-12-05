@@ -3,7 +3,6 @@
 import hashlib
 import html
 import re
-import sqlite3
 import subprocess
 from contextlib import closing
 
@@ -60,10 +59,21 @@ def test_obsidian_snapshot_refresh_and_privacy(tmp_path, capsys):
         activity = episodic.record_event(conn, type="observation", repo="parcel",
                                          payload={"message": "safe placeholder"})
         with conn:
-            conn.execute("UPDATE events SET payload=? WHERE id=?", (
-                '{"message": "Legacy ' + secret + ' ![[private]] ![badge](https://example.test/pixel)"}', activity,
-            ))
-        refs = conn.execute("SELECT reference FROM event_evidence WHERE event_id=? ORDER BY id", (current,)).fetchall()
+            conn.execute_write(
+                "MATCH (e:Event {uid: $uid}) SET e.payload = $payload, e.payload_text = $payload",
+                {
+                    "uid": f"{conn.workspace_id}::{activity}",
+                    "payload": '{"message": "Legacy ' + secret + ' ![[private]] ![badge](https://example.test/pixel)"}',
+                },
+            )
+        refs = [
+            (r["ref"],)
+            for r in conn.execute_read(
+                "MATCH (ev:Evidence {workspace_id: $ws, event_id: $eid}) "
+                "RETURN ev.reference AS ref ORDER BY ev.seq ASC, ev.uid ASC",
+                {"ws": conn.workspace_id, "eid": current},
+            )
+        ]
 
     def export():
         return cli.main(["obsidian", "--project", str(project), "--vault", str(vault)])
@@ -107,12 +117,10 @@ def test_obsidian_empty_vault_and_legacy_database(tmp_path, capsys):
     with closing(store.connect(db)) as conn:
         store.init_schema(conn)
         with conn:
-            conn.execute("DROP TABLE task_sessions")
-            conn.execute("DROP TABLE event_evidence")
-            conn.execute("DROP INDEX idx_events_task_id")
-            conn.execute("ALTER TABLE events DROP COLUMN task_id")
-            conn.execute("DROP TABLE tasks")
-            conn.execute("DROP TABLE test_capture_policy")
+            conn.execute_write(
+                "MATCH (w:WorkspaceMeta {uid: $ws}) SET w.schema_version = 1",
+                {"ws": conn.workspace_id},
+            )
     missing = tmp_path / "missing-vault"
     args = ["obsidian", "--project", str(project), "--vault", str(missing)]
     assert cli.main(args) == 2 and not missing.exists()
@@ -121,5 +129,5 @@ def test_obsidian_empty_vault_and_legacy_database(tmp_path, capsys):
     assert cli.main(args) == 0
     note, = missing.glob("TRACE *.md")
     assert "No tasks recorded." in note.read_text(encoding="utf-8")
-    with closing(sqlite3.connect(db)) as conn:
+    with closing(store.connect(db)) as conn:
         assert not store.has_task_schema(conn)

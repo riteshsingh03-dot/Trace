@@ -7,8 +7,8 @@ from contextlib import closing
 from importlib.resources import files
 import json
 from pathlib import Path
-import sqlite3
 import tempfile
+from typing import Any
 
 from memory import entity_graph, entity_history, redact, store, structural
 from memory.opencode_files import require_local_paths
@@ -36,10 +36,18 @@ def _node(row) -> dict:
     }
 
 
-def _snapshot(conn: sqlite3.Connection, name: str) -> tuple[dict, dict[str, str]]:
-    rows = conn.execute(
-        "SELECT * FROM graph_nodes ORDER BY kind, name, path, line, id LIMIT ?", (MAX_NODES + 1,),
-    ).fetchall()
+_ALLOWED_EDGE_RELS = sorted(store.ALLOWED_STRUCTURAL_RELS - {"CONTAINS", "DEFINES"})
+
+
+def _snapshot(conn: Any, name: str) -> tuple[dict, dict[str, str]]:
+    ws = conn.workspace_id
+    rows = conn.execute_read(
+        "MATCH (n:CodeNode {workspace_id: $ws}) "
+        "RETURN n.id AS id, n.parent_id AS parent_id, n.kind AS kind, n.name AS name, "
+        "n.qualified_name AS qualified_name, n.path AS path, n.line AS line "
+        "ORDER BY n.kind, n.name, n.path, n.line, n.id LIMIT $limit",
+        {"ws": ws, "limit": MAX_NODES + 1},
+    )
     if not rows or len(rows) > MAX_NODES:
         raise ValueError(f"the Obsidian view needs a graph with 1 to {MAX_NODES:,} nodes")
     nodes = {row["id"]: _node(row) for row in rows}
@@ -55,13 +63,18 @@ def _snapshot(conn: sqlite3.Connection, name: str) -> tuple[dict, dict[str, str]
             "node": node, "children": [nodes[child] for child in children.get(node_id, ())],
         }
     incoming, outgoing = defaultdict(list), defaultdict(list)
-    count = 0
-    for row in conn.execute(
-        "SELECT * FROM graph_edges ORDER BY kind, path, line, byte_column, id LIMIT ?", (MAX_EDGES + 1,),
-    ):
-        count += 1
-        if count > MAX_EDGES:
-            raise ValueError(f"the Obsidian view supports up to {MAX_EDGES:,} resolved relationships")
+    edge_rows = conn.execute_read(
+        "MATCH (src:CodeNode {workspace_id: $ws})-[e]->(dst:CodeNode {workspace_id: $ws}) "
+        "WHERE type(e) IN $allowed "
+        "RETURN src.id AS source_id, dst.id AS target_id, e.kind AS kind, e.confidence AS confidence, "
+        "e.path AS path, e.line AS line, e.byte_column AS byte_column "
+        "ORDER BY e.kind, e.path, e.line, e.byte_column, e.id LIMIT $limit",
+        {"ws": ws, "allowed": _ALLOWED_EDGE_RELS, "limit": MAX_EDGES + 1},
+    )
+    count = len(edge_rows)
+    if count > MAX_EDGES:
+        raise ValueError(f"the Obsidian view supports up to {MAX_EDGES:,} resolved relationships")
+    for row in edge_rows:
         location = redact.redact_text(row["path"])
         link = [row["kind"], row["confidence"], location, row["line"], row["byte_column"], location == row["path"]]
         source, target = nodes[row["source_id"]], nodes[row["target_id"]]
@@ -71,9 +84,10 @@ def _snapshot(conn: sqlite3.Connection, name: str) -> tuple[dict, dict[str, str]
     for node_id in incoming.keys() | outgoing.keys():
         links[node_id[0]][node_id] = {"incoming": incoming[node_id], "outgoing": outgoing[node_id]}
     root = entity_graph.ROOT
+    stamp = store.get_structural_fingerprint(conn)
     metadata = {
         "version": 1, "name": name, "root": root, "nodeCount": len(nodes), "edgeCount": count,
-        "links": sorted(links), "indexGeneration": store.get_structural_fingerprint(conn)["file_mtimes"],
+        "links": sorted(links), "indexGeneration": stamp["file_mtimes"] if stamp else None,
     }
     # Search summaries carry names and locations. Branch and relationship details stay in their own shards.
     catalog = [[redact.redact_text(row["qualified_name"])[:600], nodes[row["id"]]]
@@ -89,9 +103,7 @@ def export(project: Path, vault: Path, *, include_history: bool = False) -> Path
         raise ValueError("choose an Obsidian vault outside the indexed project")
     database = project_mod.require_db(project)
     structural.ensure_structural_memory(project)
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
+    with closing(store.connect(database, read_only=True)) as conn:
         metadata, output = _snapshot(conn, redact.redact_text(project.name)[:100])
         if include_history:
             attached, records = entity_history.export(conn, project)

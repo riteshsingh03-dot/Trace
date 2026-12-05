@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -57,6 +58,7 @@ class MCPBridgeSession:
         startup_timeout: float = 30.0,
         call_timeout: float = 60.0,
         startup_retries: int = 3,
+        env: dict[str, str] | None = None,
     ) -> None:
         if not command:
             raise MCPBridgeError("empty MCP command")
@@ -65,6 +67,7 @@ class MCPBridgeSession:
         self._startup_timeout = startup_timeout
         self._call_timeout = call_timeout
         self._startup_retries = max(1, startup_retries)
+        self._env = dict(env) if env is not None else None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._stdio_ctx = None
@@ -81,7 +84,10 @@ class MCPBridgeSession:
 
     async def _open(self) -> list[str]:
         params = StdioServerParameters(
-            command=self._command[0], args=self._command[1:], cwd=self._cwd
+            command=self._command[0],
+            args=self._command[1:],
+            cwd=self._cwd,
+            env=self._env if self._env is not None else dict(os.environ),
         )
         self._stdio_ctx = stdio_client(params)
         read, write = await self._stdio_ctx.__aenter__()

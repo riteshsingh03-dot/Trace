@@ -7,7 +7,7 @@ First run::
     trace status         # inspect what TRACE stored
     trace report         # terminal summary of memory + git + measurement
 
-TRACE stores memory in ``<project>/.agent-memory/memory.db``. Retrieved memory
+TRACE stores memory in Neo4j scoped per project via ``<project>/.agent-memory/store.json``. Retrieved memory
 can be sent to the model provider by your agent.
 """
 
@@ -73,9 +73,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_index)
 
     p = sub.add_parser("backup", help="save a consistent local memory snapshot to a new file")
-    p.add_argument("destination", type=Path, help="new SQLite backup filename")
+    p.add_argument("destination", type=Path, help="new memory backup snapshot filename")
     p.add_argument("--project", default=".", help="project directory (default: current directory)")
     p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("restore", help="restore a memory backup snapshot into a project")
+    p.add_argument("source", type=Path, help="existing memory backup snapshot filename")
+    p.add_argument("--project", default=".", help="project directory (default: current directory)")
+    p.set_defaults(func=cmd_restore)
 
     p = sub.add_parser("status", help="show what TRACE stored for a project")
     _project_arg(p)
@@ -383,6 +388,13 @@ def cmd_backup(args) -> int:
     return EXIT_OK
 
 
+def cmd_restore(args) -> int:
+    project = project_mod.resolve_project(args.project)
+    result = project_mod.restore_project(args.source, project)
+    print(f"TRACE memory restored to {result['project']} ({result['events']} events, {result['transcripts']} transcripts)")
+    return EXIT_OK
+
+
 def cmd_status(args) -> int:
     project = _resolve(args)
     info = project_mod.status_info(project)
@@ -517,7 +529,7 @@ def cmd_report(args) -> int:
     lines = [
         f"TRACE report: {info['project']}",
         "",
-        "Memory (local SQLite, this machine only)",
+        "Memory (Neo4j, workspace-scoped)",
         f"  database:      {info['db']} ({info['db_bytes']} bytes)",
         f"  structural:    {info['files']} files, {info['symbols']} symbols, "
         f"{info['relationships']} relationships",
@@ -687,7 +699,6 @@ def cmd_graph(args) -> int:
 
             with closing(store.connect(project_mod.require_db(project))) as conn:
                 store.ensure_evidence_schema(conn)
-                conn.execute("BEGIN")
                 result = entity_history.get(conn, project, args.event)
         else:
             result = project_mod.code_graph(project, args.node, args.find, args.limit, args.offset)

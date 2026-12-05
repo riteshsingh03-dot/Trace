@@ -26,7 +26,7 @@ def test_truncate_obeys_small_character_budgets(limit, expected):
 def trace_db():
     """Empty initialized TRACE database in a temp dir."""
     with tempfile.TemporaryDirectory() as tmp:
-        db = Path(tmp) / "memory.db"
+        db = Path(tmp) / "store.json"
         conn = store_mod.connect(db)
         store_mod.init_schema(conn)
         conn.close()
@@ -135,17 +135,16 @@ def test_malformed_rows_skipped(trace_db):
     _add_message(trace_db, "ses-ok", "user", "VALIDMARKER good content")
     conn = store_mod.connect(trace_db)
     try:
-        conn.execute(
-            "INSERT INTO transcript_messages (session_id, role, content, timestamp, metadata)"
-            " VALUES (?, ?, ?, ?, ?)",
-            ("ses-ok", "alien", "weird role row", "2026-01-01T00:00:00", "{}"),
-        )
-        conn.execute(
-            "INSERT INTO transcript_messages (session_id, role, content, timestamp, metadata)"
-            " VALUES (?, ?, ?, ?, ?)",
-            ("ses-ok", "user", "", "2026-01-01T00:00:00", "{}"),
-        )
-        conn.commit()
+        ws = conn.workspace_id
+        for role, content in (("alien", "weird role row"), ("user", "")):
+            mid = conn.next_id("message")
+            conn.execute_write(
+                "CREATE (m:TranscriptMessage {uid: $uid, workspace_id: $ws, id: $id, "
+                "session_id: 'ses-ok', role: $role, content: $content, "
+                "timestamp: '2026-01-01T00:00:00', metadata: '{}', "
+                "part_type: '', incomplete: false, aliases: '', word_splits: ''})",
+                {"uid": f"{ws}::{mid}", "ws": ws, "id": mid, "role": role, "content": content},
+            )
     finally:
         conn.close()
     result = sc_mod.get_session_start_context(trace_db)
@@ -211,7 +210,7 @@ if __name__ == "__main__":
 
 
 def test_query_pulls_older_relevant_message_past_the_recency_tail(tmp_path):
-    db = tmp_path / "memory.db"
+    db = tmp_path / "store.json"
     conn = store_mod.connect(db)
     store_mod.init_schema(conn)
     transcript_mod.record_message(conn, session_id="ses_old", role="user",

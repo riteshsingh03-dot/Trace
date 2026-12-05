@@ -1,6 +1,5 @@
 """Task scoping and provenance against disposable databases and Git fixtures."""
 
-import sqlite3
 import subprocess
 from contextlib import closing
 
@@ -11,7 +10,7 @@ from memory import episodic, session_context, store, task_library, transcript
 
 @pytest.fixture
 def database(tmp_path):
-    path = tmp_path / "memory.db"
+    path = tmp_path / "store.json"
     with closing(store.connect(path)) as conn:
         store.init_schema(conn)
         yield conn, path
@@ -47,33 +46,41 @@ def test_scoped_fts_filters_before_limit_and_startup_keeps_general_findings(data
     assert episodic.search_events(conn, type="observation")[0].id == general
 
 
-def test_evidence_and_fts_roll_back_together_inside_capture_transaction(database):
+def test_evidence_and_fts_roll_back_together_inside_capture_transaction(database, monkeypatch):
     conn, _ = database
     task_id = task_library.create_task(conn, "Atomic write")["id"]
     message_id = transcript.record_message(conn, session_id="demo", role="user", content="Synthetic evidence")
     evidence = [{"type": "transcript", "message_id": message_id}]
-    conn.execute(
-        "CREATE TRIGGER reject_evidence BEFORE INSERT ON event_evidence"
-        " BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END"
-    )
     earlier = episodic.record_event(conn, autocommit=False, type="observation", repo="demo")
-    with pytest.raises(sqlite3.IntegrityError, match="synthetic write failure"):
+
+    orig_write = conn.execute_write
+
+    def reject_evidence(cypher, parameters=None, *, timeout=None):
+        if "HAS_EVIDENCE" in cypher:
+            raise store.StoreError("synthetic write failure")
+        return orig_write(cypher, parameters, timeout=timeout)
+
+    monkeypatch.setattr(conn, "execute_write", reject_evidence)
+    with pytest.raises(store.StoreError, match="synthetic write failure"):
         episodic.record_event(
             conn, autocommit=False, type="attempt", repo="demo", task_id=task_id,
             payload={"message": "rollback marker"}, evidence=evidence,
         )
+    monkeypatch.undo()
     assert conn.in_transaction
     conn.commit()
     assert [row.id for row in episodic.search_events(conn)] == [earlier]
-    assert conn.execute("SELECT COUNT(*) FROM events_fts WHERE events_fts MATCH 'rollback'").fetchone()[0] == 0
-    conn.execute("DROP TRIGGER reject_evidence")
+    assert episodic.search_events(conn, query="rollback") == []
     options = dict(
         type="attempt", repo="demo", task_id=task_id, source_id="fixture:1", evidence=evidence * 2,
     )
     assert episodic.record_event(conn, **options) == episodic.record_event(conn, **options)
     assert episodic.search_events(conn, task_id=task_id)[0].evidence == evidence
     store.clear_events(conn)
-    assert conn.execute("SELECT COUNT(*) FROM event_evidence").fetchone()[0] == 0
+    assert conn.execute_read(
+        "MATCH (ev:Evidence {workspace_id: $ws}) RETURN count(ev) AS c",
+        {"ws": conn.workspace_id},
+    )[0]["c"] == 0
     assert transcript.get_session_messages(conn, "demo")[0].id == message_id
 
 
@@ -96,7 +103,7 @@ def test_evidence_is_bound_to_local_sources(database, tmp_path, monkeypatch):
     foreign_root = tmp_path / "foreign"
     foreign_root.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=foreign_root, check=True)
-    with closing(store.connect(foreign_root / "memory.db")) as other:
+    with closing(store.connect(foreign_root / "store.json")) as other:
         store.init_schema(other)
         foreign_message = transcript.record_message(other, session_id="other", role="user", content="foreign")
         foreign_task = task_library.create_task(other, "Other project")["id"]

@@ -10,12 +10,27 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+  test-linux-neo4j:
+    name: ubuntu-latest (Neo4j 5 + Full Suite)
+    runs-on: ubuntu-latest
+    services:
+      neo4j:
+        image: neo4j:5
+        env:
+          NEO4J_AUTH: neo4j/traceci123
+        ports:
+          - 7687:7687
+          - 7474:7474
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p traceci123 'RETURN 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TRACE_NEO4J_URI: bolt://localhost:7687
+      TRACE_NEO4J_USER: neo4j
+      TRACE_NEO4J_PASSWORD: traceci123
+      TRACE_NEO4J_DATABASE: neo4j
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,6 +44,30 @@ jobs:
         run: |
           git config --global user.name ci
           git config --global user.email ci@example.invalid
+      - name: Wait for Neo4j Bolt endpoint
+        run: |
+          python - <<'PY'
+          import os, time
+          from neo4j import GraphDatabase
+
+          uri = os.environ["TRACE_NEO4J_URI"]
+          auth = (os.environ["TRACE_NEO4J_USER"], os.environ["TRACE_NEO4J_PASSWORD"])
+          deadline = time.monotonic() + 60.0
+          last_err = None
+          while time.monotonic() < deadline:
+              try:
+                  with GraphDatabase.driver(uri, auth=auth) as driver:
+                      driver.verify_connectivity()
+                      with driver.session(database=os.environ["TRACE_NEO4J_DATABASE"]) as session:
+                          session.run("RETURN 1").consume()
+                  print("Neo4j Bolt ready")
+                  break
+              except Exception as exc:
+                  last_err = exc
+                  time.sleep(1.0)
+          else:
+              raise RuntimeError(f"Neo4j not ready within 60s: {last_err}")
+          PY
       - run: python -m ruff check memory trace_memory
       - name: Run tests
         shell: bash
@@ -50,12 +89,10 @@ jobs:
           python - <<'PY'
           import json
           import os
-          import sqlite3
           import shutil
           import subprocess
           import sys
           import tempfile
-          from contextlib import closing
           from pathlib import Path
 
           source = Path.cwd()
@@ -82,10 +119,15 @@ jobs:
               subprocess.run([str(trace), "doctor"], cwd=project, check=True)
               subprocess.run([str(trace), "uninstall", "--all"], cwd=project, check=True)
               subprocess.run([str(trace), "init"], cwd=project, check=True)
-              backup = root / "backup.db"
+              backup = root / "backup.json"
               subprocess.run([str(trace), "backup", str(backup)], cwd=project, check=True)
-              with closing(sqlite3.connect(backup)) as db:
-                  assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+              snapshot = json.loads(backup.read_text(encoding="utf-8"))
+              assert snapshot["format"] == "trace-neo4j-backup-v1"
+              restore_proj = root / "restore-smoke"
+              restore_proj.mkdir()
+              subprocess.run([str(trace), "restore", str(backup), "--project", str(restore_proj)], check=True)
+              subprocess.run([str(trace), "reset", "--yes", "--project", str(restore_proj)], check=True)
+              subprocess.run([str(trace), "reset", "--yes", "--project", str(project)], check=True)
               packages = Path(os.environ["RUNNER_TEMP"]) / "trace-clients/node_modules"
               package = packages / "@opencode/cli"
               manifest = json.loads((package / "package.json").read_text(encoding="utf-8"))
@@ -112,6 +154,70 @@ jobs:
                    "--claude", str(claude), "--python", str(python), "--scratch", str(root / "universal")],
                   cwd=source, check=True,
               )
+              artifacts = Path(os.environ["RUNNER_TEMP"]) / "trace-wheel-artifact"
+              artifacts.mkdir(exist_ok=True)
+              shutil.copy2(wheel, artifacts / wheel.name)
+          PY
+      - name: Upload the tested wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: trace-wheel-ubuntu-latest
+          path: ${{ runner.temp }}/trace-wheel-artifact/*.whl
+          if-no-files-found: error
+
+  test-cross-platform:
+    name: ${{ matrix.os }} (Lint + Architecture + Offline Unit Tests)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -c constraints.txt -e ".[dev,corpus]" ruff
+      - name: Configure git for fixture seeding
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+      - run: python -m ruff check memory trace_memory
+      - name: Run architecture and offline unit tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest tests/unit/test_architecture.py -q -p no:cacheprovider -rfE --tb=short
+          python -m pytest tests -m "not neo4j" -q -p no:cacheprovider -rfE --tb=short 2>&1 | tee pytest.log
+      - name: Publish failed test names as annotations
+        if: failure()
+        shell: bash
+        run: grep -E '^(FAILED|ERROR) ' pytest.log | head -40 | sed 's/^/::error::/' || true
+      - name: Verify offline wheel packaging
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          source = Path.cwd()
+          with tempfile.TemporaryDirectory(prefix="trace-wheel-") as path:
+              root = Path(path)
+              subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", path, "."],
+                             cwd=source, check=True)
+              wheel, = root.glob("trace-*.whl")
+              subprocess.run([sys.executable, "-m", "venv", str(root / "venv")], check=True)
+              bin_dir = root / "venv" / ("Scripts" if os.name == "nt" else "bin")
+              python = bin_dir / ("python.exe" if os.name == "nt" else "python")
+              trace = bin_dir / ("trace.exe" if os.name == "nt" else "trace")
+              subprocess.run([str(python), "-m", "pip", "install", "-c", str(source / "constraints.txt"), str(wheel)],
+                             cwd=root, check=True)
+              subprocess.run([str(python), "-m", "pip", "check"], cwd=root, check=True)
+              subprocess.run([str(trace), "--version"], cwd=root, check=True)
               artifacts = Path(os.environ["RUNNER_TEMP"]) / "trace-wheel-artifact"
               artifacts.mkdir(exist_ok=True)
               shutil.copy2(wheel, artifacts / wheel.name)

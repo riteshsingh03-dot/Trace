@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sqlite3
 import tempfile
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -260,24 +259,57 @@ def export(project: Path, vault: Path, focus: str | None) -> tuple[Path, Path, P
         raise ValueError(f"TRACE code maps support up to {MAX_FILES:,} visible project files")
     structural.ensure_structural_memory(project)
     fingerprint = structural._fingerprint(project, files)
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
+    with closing(store.connect(database, read_only=True)) as conn:
+        ws = conn.workspace_id
         stored = store.get_structural_fingerprint(conn)
         if not stored or stored["file_mtimes"] != fingerprint:
             raise ValueError("source files changed during export; rerun TRACE")
-        indexed = {row[0] for row in conn.execute("SELECT file FROM indexed_code_files")}
+        indexed = {
+            row["file"]
+            for row in conn.execute_read(
+                "MATCH (f:IndexedFile {workspace_id: $ws}) RETURN f.file AS file",
+                {"ws": ws},
+            )
+        }
         if focus is not None and focus not in indexed:
             raise ValueError("--focus must name an indexed project-relative source file")
-        links = conn.execute(
-            "SELECT * FROM code_links ORDER BY source_file, target_file, source_line, kind, target_symbol LIMIT ?",
-            (MAX_LINKS + 1,),
-        ).fetchall()
-        if len(links) > MAX_LINKS:
+        link_rows = conn.execute_read(
+            "MATCH (l:CodeLink {workspace_id: $ws}) "
+            "RETURN l.source_file AS source_file, l.target_file AS target_file, l.kind AS kind, "
+            "l.source_line AS source_line, l.target_symbol AS target_symbol, l.target_line AS target_line "
+            "ORDER BY l.source_file, l.target_file, l.source_line, l.kind, l.target_symbol LIMIT $limit",
+            {"ws": ws, "limit": MAX_LINKS + 1},
+        )
+        if len(link_rows) > MAX_LINKS:
             raise ValueError(f"TRACE code maps support up to {MAX_LINKS:,} resolved references")
-        symbols = conn.execute("SELECT name, kind, file, line FROM symbols ORDER BY file, line, name").fetchall()
+        links = [
+            (
+                row["source_file"],
+                row["target_file"],
+                row["kind"],
+                int(row["source_line"]),
+                row["target_symbol"] or "",
+                int(row["target_line"] or 0),
+            )
+            for row in link_rows
+        ]
+        symbols = [
+            (row["name"], row["kind"], row["file"], int(row["line"]))
+            for row in conn.execute_read(
+                "MATCH (s:Symbol {workspace_id: $ws}) "
+                "RETURN s.name AS name, s.kind AS kind, s.file AS file, s.line AS line "
+                "ORDER BY s.file, s.line, s.name",
+                {"ws": ws},
+            )
+        ]
         history = episodic.code_file_history(conn)
-        task_titles = dict(conn.execute("SELECT id, title FROM tasks"))
+        task_titles = {
+            row["id"]: row["title"]
+            for row in conn.execute_read(
+                "MATCH (t:Task {workspace_id: $ws}) RETURN t.id AS id, t.title AS title",
+                {"ws": ws},
+            )
+        }
     if focus is None and indexed:
         degree = Counter(path for row in links for path in row[:2])
         focus = min(indexed, key=lambda path: (-degree[path], path))

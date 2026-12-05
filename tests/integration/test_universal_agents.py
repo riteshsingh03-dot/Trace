@@ -108,11 +108,16 @@ def test_cross_agent_capture_recall_and_stdio(project, tmp_path, capsys):
     assert "IRIDIUM_409" in invoke(project, "antigravity", "PreInvocation", agy)["injectSteps"][0]["ephemeralMessage"]
     assert invoke(project, "antigravity", "PreInvocation", agy).get("injectSteps")
     with closing(store.connect(db_path(project))) as conn:
-        rows = conn.execute(
-            "SELECT session_id, role, content FROM transcript_messages WHERE role <> 'system' ORDER BY id"
-        ).fetchall()
-        markers = conn.execute("SELECT count(*) FROM transcript_messages WHERE role = 'system'").fetchone()[0]
-    assert [tuple(row)[:2] for row in rows] == [
+        rows = conn.execute_read(
+            "MATCH (tm:TranscriptMessage {workspace_id: $ws}) WHERE tm.role <> 'system' "
+            "RETURN tm.session_id AS session_id, tm.role AS role, tm.content AS content ORDER BY tm.id",
+            {"ws": conn.workspace_id},
+        )
+        markers = conn.execute_read(
+            "MATCH (tm:TranscriptMessage {workspace_id: $ws, role: 'system'}) RETURN count(tm) AS c",
+            {"ws": conn.workspace_id},
+        )[0]["c"]
+    assert [(row["session_id"], row["role"]) for row in rows] == [
         ("codex:same-id", "user"), ("codex:same-id", "assistant"),
         ("claude:same-id", "user"), ("claude:same-id", "assistant"), ("antigravity:same-id", "user"),
     ]
@@ -124,7 +129,7 @@ def test_cross_agent_capture_recall_and_stdio(project, tmp_path, capsys):
     other.mkdir()
 
     async def exercise():
-        params = StdioServerParameters(**command, cwd=str(other))
+        params = StdioServerParameters(**command, cwd=str(other), env=store.mcp_environment())
         async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
             await client.initialize()
             names = {tool.name for tool in (await client.list_tools()).tools}
@@ -137,7 +142,7 @@ def test_cross_agent_capture_recall_and_stdio(project, tmp_path, capsys):
             assert stopped.is_error and "COBALT_702" not in stopped.model_dump_json()
 
         generic = integrations.mcp_entry(project)
-        async with stdio_client(StdioServerParameters(**generic, cwd=str(other))) as (read, write):
+        async with stdio_client(StdioServerParameters(**generic, cwd=str(other), env=store.mcp_environment())) as (read, write):
             async with ClientSession(read, write) as client:
                 await client.initialize()
                 result = await client.call_tool("find_definition", {"name": "sample_symbol"})
@@ -166,7 +171,10 @@ def test_workspace_and_payload_boundaries(project, tmp_path):
     agy["workspacePaths"].append(str(tmp_path))
     assert invoke(project, "antigravity", "PreInvocation", agy) == {}
     with closing(store.connect(db_path(project))) as conn:
-        assert conn.execute("SELECT count(*) FROM transcript_messages").fetchone()[0] == 0
+        assert conn.execute_read(
+            "MATCH (tm:TranscriptMessage {workspace_id: $ws}) RETURN count(tm) AS c",
+            {"ws": conn.workspace_id},
+        )[0]["c"] == 0
 
 
 def test_native_session_can_recall_its_bound_task(project):

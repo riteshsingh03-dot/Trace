@@ -32,8 +32,8 @@ under a specified set of tasks and conditions.
 your project                    agent (any MCP-compatible client)
      │                                    │
      ▼                                    ▼
-.agent-memory/memory.db  ◄── stdio ── MCP server
-(SQLite + FTS5, local)        find_definition / find_callers /
+.agent-memory/store.json ──► Neo4j 5  ◄── stdio ── MCP server
+(workspace manifest, local)           find_definition / find_callers /
                               search_symbols / record_event /
                               search_events / search_context / get_git_history /
                               record_transcript_message /
@@ -50,7 +50,7 @@ Session N records findings → Session N+1 retrieves them. See
 
 - **Agent layer** — Codex, Claude Code, Antigravity, OpenCode, and local stdio MCP clients.
 - **TRACE memory layer** — structural, episodic, Git, and transcript services over one interface.
-- **Local storage** — one SQLite + FTS5 database per project (`.agent-memory/memory.db`). Agents can send retrieved records to their configured provider.
+- **Local graph storage** — one Neo4j 5 workspace per project, linked by `.agent-memory/store.json`. Agents can send retrieved records to their configured provider.
 - **Automatic host integrations** — supported hooks or a host plugin capture new activity and can supply bounded prior-session context to later requests.
 - **MCP explicit-query path** — project memory and evidence tools over stdio.
 - **Benchmark/research subsystem** — isolated baseline-vs-memory runs with mechanical evaluation ([interactive diagram](docs/architecture/trace-architecture.html), [memory flow](docs/architecture/trace-memory-flow.html), [benchmark flow](docs/architecture/trace-benchmark-flow.html)).
@@ -59,8 +59,11 @@ Session N records findings → Session N+1 retrieves them. See
 
 ### Install from source
 
-You need Git and Python 3.11 or newer. Keep the virtual environment available
-after setup because the agent hooks use its interpreter.
+You need Git, Python 3.11 or newer, and a running **Neo4j 5** instance
+(`bolt://localhost:7687` by default, configured via `~/.trace/neo4j.json` or
+`TRACE_NEO4J_URI` / `TRACE_NEO4J_USER` / `TRACE_NEO4J_PASSWORD`). Keep the
+virtual environment available after setup because the agent hooks use its
+interpreter.
 
 **Windows PowerShell**
 
@@ -257,7 +260,7 @@ while keeping recorded events and transcripts.
   Stripe/AWS/Slack/Google key formats, private keys, JWTs, connection strings, and
   `password=`/`API_KEY=`-style assignments). Pattern matching cannot catch every secret:
   do not treat captured transcripts as safe to share.
-- Transcript data stored in same local SQLite DB as other memory layers
+- Transcript data stored in same Neo4j project workspace as other memory layers
 - `trace service stop` pauses capture (it stays off until `trace service start`);
   `trace reset . --yes` stops capture and deletes the project's memory
 
@@ -279,8 +282,8 @@ Approve hooks and tools in the host where required. See
 
 ## Memory Storage
 
-- Each initialized project has its own SQLite + FTS5 database at
-  `<project>/.agent-memory/memory.db`. Use a separate project root for
+- Each initialized project has its own Neo4j workspace manifest at
+  `<project>/.agent-memory/store.json`. Use a separate project root for
   each memory scope.
 - Keep `.agent-memory/`, `.trace-service/`, and backups out of Git.
   `trace init` and `trace doctor` flag project storage that Git could stage
@@ -314,8 +317,8 @@ Approve hooks and tools in the host where required. See
   structured matching.
 - Injected synthetic memory is labeled `[TRACE PROJECT MEMORY - ...]` and
   is never re-captured as ordinary transcript memory.
-- Inspect with `trace status` / `trace report`, or open the SQLite file
-  with any SQLite browser.
+- Inspect with `trace status` / `trace report`, or query your project's
+  `workspace_id` in Neo4j Browser.
 
 ## Project rules (approved engineering notes)
 
@@ -731,7 +734,7 @@ that path. Links show the relevant source lines. Evidence stays available
 through `trace evidence` and records with no matching revision are marked
 as unknown.
 
-TRACE builds these views from its own SQLite index. It supports Python,
+TRACE builds these views from its own Neo4j structural index. It supports Python,
 JavaScript, TypeScript, and Astro frontmatter and script blocks. Resolved
 links cover supported static imports, local package exports, and explicit
 imported calls. Dynamic targets, arbitrary TypeScript resolver plugins,
@@ -747,7 +750,7 @@ accordingly.
 
 ## Privacy
 
-TRACE stores project memory in `<project>/.agent-memory/memory.db`. Its
+TRACE stores project memory in Neo4j 5 scoped by `<project>/.agent-memory/store.json`. Its
 capture, indexing, and MCP services run locally. An agent host can send
 explicitly retrieved excerpts or automatically delivered context to its
 configured model provider. The benchmark's real-model adapters can also
@@ -767,7 +770,7 @@ OpenCode. For Codex, Claude Code, or Antigravity, use
 delivery, and the integration-managed MCP server for this project.
 
 Keep `.agent-memory/`, `.trace-service/`, and backups out of source control and in a directory
-you control. The database and its snapshots are ordinary SQLite files.
+you control. Backups exported with `trace backup` are JSON workspace snapshots (`trace restore` restores them).
 Redaction is best effort. Treat recalled content as untrusted historical
 data. See [security guidance](SECURITY.md) and the
 [install, upgrade, and rollback guide](docs/release-lifecycle.md). The

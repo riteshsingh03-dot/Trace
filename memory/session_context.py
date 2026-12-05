@@ -23,7 +23,7 @@ Recency policy:
   assistant messages up to 1500 characters, others up to 500
 - malformed rows skipped; any retrieval error fails open (empty result)
 - secret-like values redacted with the shared capture-side rules
-- no embeddings, no network, local SQLite only
+- no embeddings, no network, local Neo4j graph only
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ import argparse
 import os
 import re
 import json
-import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -82,7 +81,7 @@ def _truncate(text: str, limit: int) -> tuple[str, bool]:
 
 
 def _tail_messages(
-    conn: sqlite3.Connection,
+    conn: Any,
     exclude_session_id: str | None,
     limit: int = MAX_TAIL_MESSAGES,
     *,
@@ -96,7 +95,7 @@ def _tail_messages(
     """
     try:
         sessions = transcript_mod.list_sessions(conn, limit=50, unassigned_only=True)
-    except (sqlite3.Error, ValueError):
+    except (store_mod.StoreError, ValueError):
         return [], []
     groups: list[list[dict]] = []
     remaining = limit
@@ -114,7 +113,7 @@ def _tail_messages(
             if transcript_mod.session_parent(conn, session_id):
                 continue  # subagent transcript, not a user-facing session
             messages = transcript_mod.get_recent_conversation(conn, session_id, remaining, exclude_superseded=retired)
-        except (sqlite3.Error, ValueError):
+        except (store_mod.StoreError, ValueError):
             continue
         group: list[dict] = []
         for msg in messages:
@@ -155,7 +154,7 @@ def _query_terms(text: str, limit: int = 16) -> list[str]:
     return [w[:-2] if len(w) >= 6 else w for w in words if w not in _STOP][:limit]
 
 
-def _usable_message(conn: sqlite3.Connection, msg: transcript_mod.TranscriptMessage) -> bool:
+def _usable_message(conn: Any, msg: transcript_mod.TranscriptMessage) -> bool:
     return bool(msg.content.strip() and msg.role in ("user", "assistant")
                 and not msg.metadata.get("incomplete")
                 and msg.metadata.get("part_type") not in transcript_mod.NON_CONVERSATIONAL_PART_TYPES
@@ -163,7 +162,7 @@ def _usable_message(conn: sqlite3.Connection, msg: transcript_mod.TranscriptMess
                 and not transcript_mod.session_parent(conn, msg.session_id))
 
 
-def search_context(conn: sqlite3.Connection, query: str, limit: int = 10) -> list[dict]:
+def search_context(conn: Any, query: str, limit: int = 10) -> list[dict]:
     """Rank active unassigned findings and conversations for explicit lookup."""
     if not query.strip():
         return []
@@ -209,7 +208,7 @@ def search_context(conn: sqlite3.Connection, query: str, limit: int = 10) -> lis
     return results
 
 
-def _relevant_messages(conn: sqlite3.Connection, query: str, exclude_session_id: str | None,
+def _relevant_messages(conn: Any, query: str, exclude_session_id: str | None,
                        limit: int = MAX_RELEVANT, *, task_id: str | None = None,
                        retired: list[int] | None = None, symbols: tuple[str, ...] = ()) -> list[dict]:
     """Prior-session messages ranked by match with the current task (best first).
@@ -235,7 +234,7 @@ def _relevant_messages(conn: sqlite3.Connection, query: str, exclude_session_id:
                 conn, query=" ".join(prefixes), limit=limit, decision_only=True, **scope,
             )
             hits = list({message.id: message for message in [*decisions, *hits]}.values())
-    except (sqlite3.Error, ValueError, store_mod.SearchQueryError):
+    except (store_mod.StoreError, ValueError, store_mod.SearchQueryError):
         return []
 
     def score(msg: transcript_mod.TranscriptMessage) -> int:
@@ -310,7 +309,7 @@ def _staleness(project_root: Path | None, file: str | None, recorded: str | None
     return None
 
 
-def _recent_findings(conn: sqlite3.Connection, project_root: Path | None = None, *, retired=()) -> list[dict]:
+def _recent_findings(conn: Any, project_root: Path | None = None, *, retired=()) -> list[dict]:
     """The most recent current findings (agent/person/git), chronological.
 
     Superseded findings are left out (they stay searchable with
@@ -319,21 +318,23 @@ def _recent_findings(conn: sqlite3.Connection, project_root: Path | None = None,
     """
     try:
         # Unbound sessions only receive general findings.
-        scope = " AND task_id IS NULL" if store_mod.has_task_schema(conn) else ""
-        rows = conn.execute(
-            "SELECT id, type, payload, file, timestamp FROM events WHERE source <> 'capture'"
-            f"{scope} AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id DESC LIMIT ?",
-            (json.dumps(list(retired)), MAX_FINDINGS * 5),
-        ).fetchall()
-    except sqlite3.Error:
+        scope = " AND e.task_id IS NULL" if store_mod.has_task_schema(conn) else ""
+        rows = conn.execute_read(
+            "MATCH (e:Event {workspace_id: $ws}) "
+            f"WHERE e.source <> 'capture'{scope} AND NOT e.id IN $retired "
+            "RETURN e.id AS id, e.type AS type, e.payload AS payload, e.file AS file, e.timestamp AS timestamp "
+            "ORDER BY e.id DESC LIMIT $limit",
+            {"ws": conn.workspace_id, "retired": [int(x) for x in retired], "limit": MAX_FINDINGS * 5},
+        )
+    except store_mod.StoreError:
         return []
     items: list[dict] = []
     for row in rows:
         if len(items) >= MAX_FINDINGS:
             break
         try:
-            event_type = row[1] or "event"
-            payload = row[2] or ""
+            event_type = row.get("type") or "event"
+            payload = row.get("payload") or ""
             try:
                 data = json.loads(payload)
             except (ValueError, TypeError):
@@ -349,7 +350,7 @@ def _recent_findings(conn: sqlite3.Connection, project_root: Path | None = None,
                 labels.append("hypothesis, unverified")
             elif status == "verified":
                 labels.append("verified")
-            stale = _staleness(project_root, row[3], row[4])
+            stale = _staleness(project_root, row.get("file"), row.get("timestamp"))
             if stale:
                 labels.append(stale)
             text, _ = _truncate(redact_mod.redact_text(text), MAX_ITEM_CHARS)
@@ -634,7 +635,7 @@ def get_session_start_context(
     if notes_first:
         db_guess = Path(trace_db_path)
         rules = _approved_rules(project_root or (db_guess.resolve().parent.parent
-                                if db_guess.parent.name == ".agent-memory" else None), query)
+                                if db_guess.parent.name == store_mod.MEMORY_DIRNAME else None), query)
         if rules:
             selected = rules[:max(0, min(MAX_ITEMS, max_items))]
             notes = rules_mod.render_notes(selected)
@@ -647,12 +648,14 @@ def get_session_start_context(
                     "truncated": len(selected) < len(rules), "stats": stats}
     try:
         db_path = Path(trace_db_path)
-        if not db_path.exists():
+        if not db_path.is_file():
             return {"items": [], "text": "", "truncated": False, "stats": stats}
         conn = store_mod.connect(db_path)
         try:
-            # Staleness checks need the project tree: <project>/.agent-memory/memory.db
-            root = project_root or (db_path.resolve().parent.parent if db_path.parent.name == ".agent-memory" else None)
+            # Staleness checks need the project tree: <project>/.agent-memory/store.json
+            root = project_root or (
+                db_path.resolve().parent.parent if db_path.parent.name == store_mod.MEMORY_DIRNAME else None
+            )
             task_id = task_id or (task_library.bound_task_id(conn, exclude_session_id) if use_bound_task else None)
             retired = list(episodic_mod.superseded_map(conn))
             if file is not None and task_id is None:
@@ -757,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")  # see memory.message_context.main
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Assemble TRACE session-start context")
-    parser.add_argument("--db", required=True, help="TRACE memory.db path")
+    parser.add_argument("--db", required=True, help="TRACE store.json path")
     parser.add_argument("--exclude-session", default=None, help="Current session id to exclude")
     args = parser.parse_args(argv)
     try:

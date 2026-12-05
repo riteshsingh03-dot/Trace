@@ -15,7 +15,7 @@ FIXED_TS = "2026-03-02T10:00:00+00:00"
 
 def test_git_facts_persist_and_retrieve(tmp_path, seeded_history):
     history_dir, shas = seeded_history
-    db_path = tmp_path / "memory.db"
+    db_path = tmp_path / "store.json"
     conn = store_mod.connect(db_path)
     store_mod.init_schema(conn)
     try:
@@ -60,7 +60,7 @@ def test_git_facts_persist_and_retrieve(tmp_path, seeded_history):
 def test_structural_and_episodic_share_db(tmp_path, seeded_fixture):
     """Proves table coexistence: indexing never touches events and vice versa."""
     fixture_dir, _head = seeded_fixture
-    db_path = tmp_path / "memory.db"
+    db_path = tmp_path / "store.json"
     conn = store_mod.connect(db_path)
     store_mod.init_schema(conn)
     try:

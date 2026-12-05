@@ -46,7 +46,7 @@ def test_init_creates_db_and_indexes(sample_project, capsys):
     assert run_cli("init", str(sample_project)) == 0
     out = capsys.readouterr().out
     assert "initialized" in out
-    db = sample_project / ".agent-memory" / "memory.db"
+    db = sample_project / ".agent-memory" / "store.json"
     assert db.exists()
     info = project_mod.status_info(sample_project)
     assert info["symbols"] >= 2  # get_session_timeout + login
@@ -76,10 +76,17 @@ def test_task_commands_link_and_redact_legacy_records(sample_project, capsys):
 
     fake_secret = "ghp_" + "Ab9Z" * 9
     with closing(store.connect(project_mod.db_path(sample_project))) as conn, conn:
-        conn.execute("UPDATE events SET payload = ? WHERE id = ?",
-                     (json.dumps({"message": f"Legacy {fake_secret}", fake_secret: "test"}), event_id))
-        conn.execute("UPDATE transcript_messages SET content = ? WHERE id = ?",
-                     (f"Legacy {fake_secret}", message_id))
+        conn.execute_write(
+            "MATCH (e:Event {uid: $uid}) SET e.payload = $payload, e.payload_text = $payload",
+            {
+                "uid": f"{conn.workspace_id}::{event_id}",
+                "payload": json.dumps({"message": f"Legacy timeout {fake_secret}", fake_secret: "test"}),
+            },
+        )
+        conn.execute_write(
+            "MATCH (m:TranscriptMessage {uid: $uid}) SET m.content = $content",
+            {"uid": f"{conn.workspace_id}::{message_id}", "content": f"Legacy timeout {fake_secret}"},
+        )
     assert run_cli("task", "show", task["id"], "--project", path) == 0
     shown = capsys.readouterr().out
     assert fake_secret not in shown
@@ -125,7 +132,10 @@ def test_privacy_and_preview_follow_project_controls(sample_project, tmp_path, m
     with closing(store.connect(project_mod.db_path(sample_project))) as conn:
         row = transcript.record_message(conn, session_id="prior", role="user", content="Orchid decision approved.")
         with conn:
-            conn.execute("UPDATE transcript_messages SET content = ? WHERE id = ?", (f"Orchid {secret}", row))
+            conn.execute_write(
+                "MATCH (m:TranscriptMessage {uid: $uid}) SET m.content = $content",
+                {"uid": f"{conn.workspace_id}::{row}", "content": f"Orchid {secret}"},
+            )
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO("Orchid café\0".encode("utf-8"))))
     assert run_cli("preview", "--query-stdin", "--session", "new", "--project", path) == 0
     block = capsys.readouterr().out
@@ -290,7 +300,7 @@ def test_reset_requires_yes(sample_project, capsys):
     run_cli("init", str(sample_project))
     capsys.readouterr()
     assert run_cli("reset", str(sample_project)) == 2
-    assert (sample_project / ".agent-memory" / "memory.db").exists()
+    assert (sample_project / ".agent-memory" / "store.json").exists()
     assert run_cli("reset", str(sample_project), "--yes") == 0
     assert (sample_project / ".trace-service" / "integration.disabled").is_file()
     assert not (sample_project / ".agent-memory").exists()
@@ -341,6 +351,7 @@ def test_mcp_server_reaches_cli_database(sample_project, tmp_path):
     probe.write_text(
         "import asyncio\n"
         "import json\n"
+        "import os\n"
         "import sys\n"
         "from mcp import ClientSession, StdioServerParameters\n"
         "from mcp.client.stdio import stdio_client\n"
@@ -348,7 +359,8 @@ def test_mcp_server_reaches_cli_database(sample_project, tmp_path):
         "    params = StdioServerParameters(\n"
         "        command=sys.executable,\n"
         "        args=['-m', 'memory.mcp_server', '--db', sys.argv[1],\n"
-        "              '--repo', sys.argv[2]])\n"
+        "              '--repo', sys.argv[2]],\n"
+        "        env=dict(os.environ))\n"
         "    async with stdio_client(params) as (read, write):\n"
         "        async with ClientSession(read, write) as session:\n"
         "            await session.initialize()\n"
@@ -367,7 +379,7 @@ def test_mcp_server_reaches_cli_database(sample_project, tmp_path):
     env["PYTHONPATH"] = str(repo_root) + os.pathsep + env.get("PYTHONPATH", "")
     proc = subprocess.run(
         [sys.executable, str(probe),
-         str(sample_project / ".agent-memory" / "memory.db"),
+         str(sample_project / ".agent-memory" / "store.json"),
          str(sample_project)],
         capture_output=True, text=True, timeout=120,
         cwd=str(tmp_path),
@@ -377,30 +389,37 @@ def test_mcp_server_reaches_cli_database(sample_project, tmp_path):
     assert json.loads(proc.stdout.strip()) == {"defs": 1, "evts": 1}
 
 
-def test_backup_copies_committed_wal_and_keeps_existing_destination(tmp_path, capsys):
-    import sqlite3
-    from contextlib import closing
-
+def test_backup_exports_snapshot_restores_isolated_and_keeps_existing_destination(tmp_path, capsys):
     from trace_memory import project
 
     folder = tmp_path / "project"
     folder.mkdir()
+    (folder / "app.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
     project.init_project(folder)
-    destination = tmp_path / "private snapshot.db"
-    with closing(sqlite3.connect(project.db_path(folder))) as active:
-        assert active.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
-        active.execute("PRAGMA wal_autocheckpoint=0")
-        active.execute("CREATE TABLE backup_probe (message TEXT)")
-        active.execute("INSERT INTO backup_probe VALUES ('latest committed data')")
-        active.commit()
-        assert cli_mod.main(["backup", str(destination), "--project", str(folder)]) == 0
-        assert "backup written" in capsys.readouterr().out
-    with closing(sqlite3.connect(destination)) as restored:
-        assert restored.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        assert restored.execute("SELECT message FROM backup_probe").fetchone() == ("latest committed data",)
+    assert cli_mod.main(["record", str(folder), "--type", "decision", "--message", "Snapshot canary event"]) == 0
+    capsys.readouterr()
+
+    destination = tmp_path / "private snapshot.json"
+    assert cli_mod.main(["backup", str(destination), "--project", str(folder)]) == 0
+    assert "backup written" in capsys.readouterr().out
+    snap = json.loads(destination.read_text(encoding="utf-8"))
+    assert snap["format"] == store.BACKUP_FORMAT
+    assert len(snap["events"]) == 1
+
     digest_before = destination.read_bytes()
     assert cli_mod.main(["backup", str(destination), "--project", str(folder)]) == 2
     assert destination.read_bytes() == digest_before
+
+    restored_dir = tmp_path / "restored-project"
+    restored_dir.mkdir()
+    assert cli_mod.main(["restore", str(destination), "--project", str(restored_dir)]) == 0
+    assert "restored" in capsys.readouterr().out
+    orig_ws = store.read_manifest(project.db_path(folder))["workspace_id"]
+    restored_ws = store.read_manifest(project.db_path(restored_dir))["workspace_id"]
+    assert orig_ws != restored_ws
+    assert project.status_info(restored_dir)["events"] == 1
+    assert cli_mod.main(["events", str(restored_dir), "--query", "canary"]) == 0
+    assert "Snapshot canary event" in capsys.readouterr().out
 
 
 def test_reset_preserves_memory_when_capture_cannot_stop(sample_project, monkeypatch):
@@ -416,23 +435,14 @@ def test_reset_preserves_memory_when_capture_cannot_stop(sample_project, monkeyp
 
 
 def test_backup_failure_keeps_final_filename_absent(sample_project, tmp_path, monkeypatch):
-    import sqlite3
-    from types import SimpleNamespace
-
     assert run_cli("init", str(sample_project)) == 0
-    target = tmp_path / "backup.db"
-    connect = sqlite3.connect
+    target = tmp_path / "backup.json"
 
     def fail_backup(*_args, **_kwargs):
         assert not target.exists()
-        raise sqlite3.OperationalError("synthetic backup interruption")
+        raise store.StoreError("synthetic backup interruption")
 
-    def open_db(*args, **kwargs):
-        if kwargs.get("uri"):
-            return SimpleNamespace(backup=fail_backup, close=lambda: None)
-        return connect(*args, **kwargs)
-
-    monkeypatch.setattr(sqlite3, "connect", open_db)
+    monkeypatch.setattr(store, "export_workspace_snapshot", fail_backup)
     assert run_cli("backup", str(target), "--project", str(sample_project)) == 2
     assert not target.exists()
     assert not list(tmp_path.glob(".trace-backup-*"))

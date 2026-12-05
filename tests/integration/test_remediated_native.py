@@ -2,7 +2,6 @@
 
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +10,7 @@ from threading import Timer
 
 import pytest
 
+from memory import store
 from trace_memory import cli, project
 from trace_memory.native import HOOK_HOSTS, MAX_PAYLOAD_BYTES
 
@@ -32,8 +32,16 @@ def hook(root, host, session, text, turn="1"):
 
 def rows(root):
     database = project.db_path(root)
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
-        return conn.execute("SELECT session_id, role, content FROM transcript_messages ORDER BY id").fetchall()
+    with closing(store.connect(database, read_only=True)) as conn:
+        return [
+            (r["session_id"], r["role"], r["content"])
+            for r in conn.execute_read(
+                "MATCH (tm:TranscriptMessage {workspace_id: $ws}) "
+                "RETURN tm.session_id AS session_id, tm.role AS role, tm.content AS content "
+                "ORDER BY tm.id",
+                {"ws": conn.workspace_id},
+            )
+        ]
 
 
 def install(root, host, capsys):
@@ -43,8 +51,9 @@ def install(root, host, capsys):
 
 def test_contention_retries_and_reports_exhaustion(tmp_path, capsys):
     install(tmp_path, "codex", capsys)
-    with closing(sqlite3.connect(project.db_path(tmp_path), check_same_thread=False)) as writer:
-        writer.execute("BEGIN IMMEDIATE")
+    with closing(store.connect(project.db_path(tmp_path))) as writer:
+        writer.begin_tx()
+        writer.acquire_workspace_lock()
         timer = Timer(1.7, writer.rollback)
         timer.start()
         try:
@@ -53,7 +62,8 @@ def test_contention_retries_and_reports_exhaustion(tmp_path, capsys):
             timer.join()
         assert "unavailable" not in result.stderr
         assert [role for _, role, _ in rows(tmp_path)] == ["system", "user"]
-        writer.execute("BEGIN IMMEDIATE")
+        writer.begin_tx()
+        writer.acquire_workspace_lock()
         result = hook(tmp_path, "codex", "exhausted", "A private synthetic prompt under a persistent lock.")
         writer.rollback()
     assert "database_busy" in result.stderr and "private synthetic" not in result.stderr
@@ -135,7 +145,8 @@ from trace_memory.project import db_path
 root = Path(sys.argv[1])
 with capture_lock(root):
     connection = store.connect(db_path(root))
-    connection.execute('BEGIN IMMEDIATE')
+    connection.begin_tx()
+    connection.acquire_workspace_lock()
     transcript.record_message(connection, autocommit=False, session_id='interrupted', role='system', content='pending')
     print('ready', flush=True)
     sys.stdin.read()

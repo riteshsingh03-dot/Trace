@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from contextlib import closing
 
@@ -70,7 +71,7 @@ def test_natural_rank_strict_controls_and_mcp_parity(tmp_path):
     async def call():
         params = StdioServerParameters(command=sys.executable, args=[
             "-m", "trace_memory.native", "mcp", "mcp", str(tmp_path),
-        ])
+        ], env=dict(os.environ))
         async with stdio_client(params) as (reader, writer):
             async with ClientSession(reader, writer) as session:
                 await session.initialize()
@@ -144,7 +145,7 @@ def test_questions_contractions_paths_and_strict_syntax_across_search_and_recall
     async def call():
         params = StdioServerParameters(command=sys.executable, args=[
             "-m", "trace_memory.native", "mcp", "mcp", str(tmp_path),
-        ])
+        ], env=dict(os.environ))
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
             await session.initialize()
             for query in lookup_queries:

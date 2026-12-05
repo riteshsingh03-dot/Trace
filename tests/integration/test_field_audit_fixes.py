@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from contextlib import closing
 
@@ -25,7 +26,9 @@ def _exercise(root, callback, *, evidence=True):
         args.append("--evidence")
 
     async def run():
-        async with stdio_client(StdioServerParameters(command=sys.executable, args=args)) as (reader, writer):
+        async with stdio_client(
+            StdioServerParameters(command=sys.executable, args=args, env=dict(os.environ))
+        ) as (reader, writer):
             async with ClientSession(reader, writer) as client:
                 await client.initialize()
                 await callback(client)
@@ -156,16 +159,28 @@ def test_recall_variants_upgrade_indexes_and_rank_findings_above_echoes(tmp_path
                                         payload={"message": "Retain compare_digest for constant-time signature comparison."})
         transcript.record_message(conn, session_id="earlier", role="user", content="Why do old tokens fail?")
         transcript.record_message(conn, session_id="earlier", role="assistant", content="Check HTTPError handling.")
-        conn.executescript("""
-            DROP TABLE events_fts;
-            CREATE VIRTUAL TABLE events_fts USING fts5(type, symbol, file, payload_text);
-            INSERT INTO events_fts (rowid, type, symbol, file, payload_text)
-                SELECT id, type, symbol, file, payload FROM events;
-            DROP TABLE transcript_messages_fts;
-            CREATE VIRTUAL TABLE transcript_messages_fts USING fts5(session_id, role, content);
-            INSERT INTO transcript_messages_fts (rowid, session_id, role, content)
-                SELECT id, session_id, role, content FROM transcript_messages;
-        """)
+        with conn.driver.session(database=conn.database) as session:
+            session.run("DROP INDEX events_fts IF EXISTS").consume()
+            session.run(
+                "CREATE FULLTEXT INDEX events_fts IF NOT EXISTS "
+                "FOR (e:Event) ON EACH [e.type, e.symbol, e.file, e.payload_text] "
+                "OPTIONS { indexConfig: { `fulltext.analyzer`: 'standard-no-stop-words' } }"
+            ).consume()
+            session.run("DROP INDEX transcript_messages_fts IF EXISTS").consume()
+            session.run(
+                "CREATE FULLTEXT INDEX transcript_messages_fts IF NOT EXISTS "
+                "FOR (m:TranscriptMessage) ON EACH [m.session_id, m.role, m.content] "
+                "OPTIONS { indexConfig: { `fulltext.analyzer`: 'standard-no-stop-words' } }"
+            ).consume()
+            session.run("CALL db.awaitIndexes(30)").consume()
+        conn.execute_write(
+            "MATCH (e:Event {workspace_id: $ws}) SET e.aliases = null, e.word_splits = null",
+            {"ws": conn.workspace_id},
+        )
+        conn.execute_write(
+            "MATCH (m:TranscriptMessage {workspace_id: $ws}) SET m.aliases = null, m.word_splits = null",
+            {"ws": conn.workspace_id},
+        )
         assert not episodic.search_events(conn, query="expired")
     cases = {
         "expired": expired,

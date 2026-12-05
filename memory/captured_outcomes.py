@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sqlite3
 import time
 from pathlib import Path
+from typing import Any
 
 from memory import episodic, redact, store, task_library, transcript
 
@@ -28,26 +28,42 @@ _EXIT = {
 }
 
 
-def configure(conn: sqlite3.Connection, action: str) -> dict:
+def configure(conn: Any, action: str) -> dict:
     store.ensure_capture_schema(conn)
-    with conn:
+    ws = conn.workspace_id
+    uid = f"{ws}::policy"
+
+    def _work() -> None:
         if action == "on":
-            conn.execute(
-                "INSERT INTO test_capture_policy VALUES (1, ?) ON CONFLICT(id) DO NOTHING",
-                (time.time_ns() // 1_000_000,),
+            conn.execute_write(
+                "MERGE (p:CapturePolicy {uid: $uid}) "
+                "ON CREATE SET p.workspace_id = $ws, p.enabled_since_ms = $ms",
+                {"uid": uid, "ws": ws, "ms": time.time_ns() // 1_000_000},
             )
         elif action == "off":
-            conn.execute("DELETE FROM test_capture_policy WHERE id = 1")
+            conn.execute_write(
+                "MATCH (p:CapturePolicy {uid: $uid}) DETACH DELETE p",
+                {"uid": uid},
+            )
+
+    if conn.in_transaction:
+        _work()
+    else:
+        with conn:
+            _work()
     since = _enabled_since(conn)
     return {"enabled": since is not None, "enabled_since_ms": since}
 
 
-def _enabled_since(conn: sqlite3.Connection) -> int | None:
-    row = conn.execute("SELECT enabled_since_ms FROM test_capture_policy WHERE id = 1").fetchone()
-    return row[0] if row is not None else None
+def _enabled_since(conn: Any) -> int | None:
+    rows = conn.execute_read(
+        "MATCH (p:CapturePolicy {uid: $uid}) RETURN p.enabled_since_ms AS ms",
+        {"uid": f"{conn.workspace_id}::policy"},
+    )
+    return int(rows[0]["ms"]) if rows and rows[0].get("ms") is not None else None
 
 
-def should_wait(conn: sqlite3.Connection, created_ms: int, part: dict, v2: bool, root: Path) -> bool:
+def should_wait(conn: Any, created_ms: int, part: dict, v2: bool, root: Path) -> bool:
     if part.get("type") != "tool" or part.get("name" if v2 else "tool") != ("shell" if v2 else "bash"):
         return False
     state = part.get("state")
@@ -194,7 +210,7 @@ def summarize(part: dict, v2: bool, root: Path) -> dict | None:
 
 
 def record(
-    conn: sqlite3.Connection,
+    conn: Any,
     autocommit: bool,
     *,
     project: Path,
@@ -218,32 +234,43 @@ def record(
     layout = "v2" if v2 else "v1"
     digest = hashlib.sha256(json.dumps((layout, *ids)).encode("ascii")).hexdigest()
     source_id = f"test-outcome:{digest}"
-    started = not conn.in_transaction
-    if started:
-        conn.execute("BEGIN IMMEDIATE")
-    conn.execute("SAVEPOINT test_outcome")
+    started_batch = False
+    if not conn.in_transaction:
+        conn.begin_batch()
+        started_batch = True
+    use_savepoint = conn.in_batch
+    if use_savepoint:
+        conn.savepoint("test_outcome")
     try:
         written = _persist(conn, repo, session_id, message_id, tool_id, created_ms, layout, source_id, summary)
     except BaseException:
-        conn.execute("ROLLBACK TO test_outcome")
-        conn.execute("RELEASE test_outcome")
-        if started:
+        if use_savepoint:
+            conn.rollback_to("test_outcome")
+            conn.release_savepoint("test_outcome")
+        if started_batch:
             conn.rollback()
         raise
-    conn.execute("RELEASE test_outcome")
-    if autocommit and written:
+    if use_savepoint:
+        conn.release_savepoint("test_outcome")
+    if autocommit and written and conn.in_transaction:
         conn.commit()
-    elif started and not written:
+    elif started_batch and not written:
         conn.rollback()
     return written
 
 
 def _persist(conn, repo, session_id, message_id, tool_id, created_ms, layout, source_id, summary) -> bool:
-    # Recheck consent under the same write lock as the event and its evidence.
+    # Recheck consent under the same batch/transaction as the event and its evidence.
     since = _enabled_since(conn)
     if since is None or created_ms <= since:
         return False
-    if conn.execute("SELECT 1 FROM events WHERE source_id = ?", (source_id,)).fetchone() is not None:
+    ws_src = f"{conn.workspace_id}::{source_id}"
+    if conn.batch_state is not None and ws_src in conn.batch_state.event_sources:
+        return False
+    if conn.execute_read(
+        "MATCH (e:Event {ws_source_id: $ws_src}) RETURN e.id AS id LIMIT 1",
+        {"ws_src": ws_src},
+    ):
         return False
     task_id = task_library.bound_task_id(conn, session_id)
     description = f"pytest outcome: {summary['outcome']}"

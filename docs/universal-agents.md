@@ -76,7 +76,7 @@ These integrations run where the project and TRACE interpreter are available.
 Hosted ChatGPT Work and cloud coding sessions are outside the local installer’s
 scope. A Codex desktop or IDE session must be using a compatible local runtime.
 
-All hosts use the existing `.agent-memory/memory.db` and its structural,
+All hosts use the existing `<project>/.agent-memory/store.json` workspace and its structural,
 transcript, and event APIs. The first structural MCP lookup builds or refreshes
 the code index. Native hook session IDs carry a host prefix, so IDs can be
 shared with `trace task bind-session` without colliding across agents. Sessions
@@ -124,7 +124,7 @@ and project-level state. Hook approval and environment overrides in a running
 host also affect what it executes. A manually configured MCP server has its
 own lifecycle.
 
-Native hooks retry transient SQLite contention for a bounded period. If a
+Native hooks retry transient Neo4j store contention for a bounded period. If a
 write still fails, the hook reports the failure and privacy diagnostics
 retain an error category and timestamp. These diagnostics contain no
 transcript text. A later replay of the same source can save the event

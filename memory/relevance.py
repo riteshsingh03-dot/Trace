@@ -33,16 +33,23 @@ def graph_matches(conn, query, task_id, *, unassigned_only=False, exclude=()):
     terms = list(dict.fromkeys(term.replace("\\", "/").rstrip(".") for term in IDENTIFIERS.findall(query[:2000])))[:24]
     if not terms:
         return {}, ()
-    markers = ",".join("?" for _ in terms)
-    rows = conn.execute(f"""
-        SELECT id, path, name, kind, line FROM graph_nodes
-        WHERE (kind='file' AND path IN ({markers})) OR
-            (line IS NOT NULL AND qualified_name IN ({markers})) OR
-            (line IS NOT NULL AND name IN ({markers}) AND
-               (path IN ({markers}) OR (SELECT count(*) FROM graph_nodes g
-                                         WHERE g.name=graph_nodes.name AND g.line IS NOT NULL)=1))
-        ORDER BY path, line LIMIT 24
-    """, (*terms, *terms, *terms, *terms)).fetchall()
+    ws = conn.workspace_id
+    rows = conn.execute_read(
+        """
+        MATCH (n:CodeNode {workspace_id: $ws})
+        WHERE (n.kind = 'file' AND n.path IN $terms)
+           OR (n.line IS NOT NULL AND n.qualified_name IN $terms)
+           OR (n.line IS NOT NULL AND n.name IN $terms AND (
+               n.path IN $terms OR COUNT {
+                   MATCH (g:CodeNode {workspace_id: $ws})
+                   WHERE g.name = n.name AND g.line IS NOT NULL
+               } = 1
+           ))
+        RETURN n.id AS id, n.path AS path, n.name AS name, n.kind AS kind, n.line AS line
+        ORDER BY n.path, n.line LIMIT 24
+        """,
+        {"ws": ws, "terms": terms},
+    )
     by_id = {row["id"]: row for row in rows}
     named = {row["id"] for row in rows if row["line"] is not None and row["path"] in terms}
     definitions = {row["id"] for row in rows if row["id"] in named and row["kind"] in ("function", "method")}
@@ -70,17 +77,32 @@ def decision_targets(conn, project, text, file, symbol, verified_files):
     terms = list(dict.fromkeys(IDENTIFIERS.findall(text[:500])))[:32]
     if not terms:
         return []
-    markers = ",".join("?" for _ in terms)
-    rows = conn.execute(f"""
-        SELECT n.name, n.qualified_name, n.path, n.line, f.source_hash
-        FROM graph_nodes n JOIN structural_fragments f ON n.path=f.file
-        WHERE n.line IS NOT NULL AND ((n.qualified_name IN ({markers}) AND
-            (SELECT count(*) FROM graph_nodes p WHERE p.qualified_name=n.qualified_name AND p.line IS NOT NULL)=1) OR
-            (n.name IN ({markers}) AND ((n.path=? AND n.name=? AND
-                (SELECT count(*) FROM graph_nodes p WHERE p.path=n.path AND p.name=n.name AND p.line IS NOT NULL)=1)
-             OR (SELECT count(*) FROM graph_nodes p WHERE p.name=n.name AND p.line IS NOT NULL)=1)))
+    ws = conn.workspace_id
+    rows = conn.execute_read(
+        """
+        MATCH (n:CodeNode {workspace_id: $ws}), (f:StructuralFragment {workspace_id: $ws, file: n.path})
+        WHERE n.line IS NOT NULL AND (
+            (n.qualified_name IN $terms AND COUNT {
+                MATCH (p:CodeNode {workspace_id: $ws})
+                WHERE p.qualified_name = n.qualified_name AND p.line IS NOT NULL
+            } = 1)
+            OR (n.name IN $terms AND (
+                (n.path = $file AND n.name = $symbol AND COUNT {
+                    MATCH (p:CodeNode {workspace_id: $ws})
+                    WHERE p.path = n.path AND p.name = n.name AND p.line IS NOT NULL
+                } = 1)
+                OR COUNT {
+                    MATCH (p:CodeNode {workspace_id: $ws})
+                    WHERE p.name = n.name AND p.line IS NOT NULL
+                } = 1
+            ))
+        )
+        RETURN n.name AS name, n.qualified_name AS qualified_name, n.path AS path,
+               n.line AS line, f.source_hash AS source_hash
         ORDER BY n.path, n.line LIMIT 16
-    """, (*terms, *terms, (file or "").replace("\\", "/"), symbol)).fetchall()
+        """,
+        {"ws": ws, "terms": terms, "file": (file or "").replace("\\", "/"), "symbol": symbol},
+    )
     targets = []
     positions = {name: index for index, name in enumerate(terms)}
     for row in sorted(rows, key=lambda row: min(positions.get(row[key], len(terms)) for key in ("name", "qualified_name"))):

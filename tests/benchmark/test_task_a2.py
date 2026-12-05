@@ -18,6 +18,7 @@ BANNED_PROMPT_TOKENS = [
     "get_git_history",
     "tree-sitter",
     "sqlite",
+    "neo4j",
     "fts",
     "evaluator",
     "task.yaml",

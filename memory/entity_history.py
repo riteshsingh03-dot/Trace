@@ -30,43 +30,79 @@ def candidates(conn, node_ids, task_id=None, limit=30, unassigned_only=False, *,
     """Shortlist exact definitions and evidence-backed decisions before routine file history."""
     if not node_ids:
         return []
-    markers = ",".join("?" for _ in node_ids)
-    scope = " AND e.task_id=?" if task_id else (" AND e.task_id IS NULL" if unassigned_only else "")
-    return conn.execute(f"""
-        WITH focus AS (SELECT * FROM graph_nodes WHERE id IN ({markers})),
-        attached AS (
-            SELECT n.id AS node_id, e.id AS event_id FROM focus n
-            JOIN events e ON replace(e.file, char(92), '/')=n.path
-            WHERE e.source != 'capture' OR json_extract(e.payload, '$.kind')='test_outcome'
-              UNION
-            SELECT n.id, l.event_id FROM focus n JOIN event_evidence l ON l.git_path=n.path
-            WHERE n.kind IN ('file', 'module')
-        )
-        SELECT DISTINCT a.node_id, e.id, n.line IS NOT NULL AS definition_match,
-            CASE WHEN e.type='decision' AND json_extract(e.payload, '$.status')='verified'
-                 AND EXISTS (SELECT 1 FROM event_evidence ev WHERE ev.event_id=e.id)
-                 THEN 1 ELSE 0 END AS verified_decision
-        FROM attached a
-        JOIN focus n ON n.id=a.node_id JOIN events e ON e.id=a.event_id
-        WHERE (n.kind IN ('file', 'module') OR (n.line IS NOT NULL AND replace(e.file, char(92), '/')=n.path AND
-          (e.symbol=n.qualified_name OR (e.symbol=n.name AND
-            (SELECT count(*) FROM graph_nodes same WHERE same.path=n.path AND same.name=n.name AND same.line IS NOT NULL)=1))))
-        {scope} AND e.id NOT IN (SELECT value FROM json_each(?))
-        ORDER BY definition_match DESC, verified_decision DESC, e.id DESC, a.node_id LIMIT ?
-    """, (*node_ids, *((task_id,) if task_id else ()), json.dumps(list(exclude)), limit)).fetchall()
+    ws = conn.workspace_id
+    params: dict = {
+        "ws": ws,
+        "node_ids": list(node_ids),
+        "exclude": list(exclude),
+        "limit": int(limit),
+    }
+    if task_id:
+        scope = " AND e.task_id = $task_id"
+        params["task_id"] = task_id
+    elif unassigned_only:
+        scope = " AND e.task_id IS NULL"
+    else:
+        scope = ""
+    return conn.execute_read(
+        f"""
+        CALL {{
+            MATCH (n:CodeNode {{workspace_id: $ws}}), (e:Event {{workspace_id: $ws}})
+            WHERE n.id IN $node_ids AND e.file_norm = n.path
+              AND (e.source <> 'capture' OR e.payload_kind = 'test_outcome')
+            RETURN n AS node, e AS event
+            UNION
+            MATCH (n:CodeNode {{workspace_id: $ws}}),
+                  (e:Event {{workspace_id: $ws}})-[:HAS_EVIDENCE]->(ev:Evidence {{workspace_id: $ws}})
+            WHERE n.id IN $node_ids AND n.kind IN ['file', 'module'] AND ev.git_path = n.path
+            RETURN n AS node, e AS event
+        }}
+        WITH DISTINCT node AS n, event AS e
+        WHERE (n.kind IN ['file', 'module'] OR (
+            n.line IS NOT NULL AND e.file_norm = n.path AND (
+                e.symbol = n.qualified_name OR (
+                    e.symbol = n.name AND COUNT {{
+                        MATCH (same:CodeNode {{workspace_id: $ws}})
+                        WHERE same.path = n.path AND same.name = n.name AND same.line IS NOT NULL
+                    }} = 1
+                )
+            )
+        ))
+        {scope}
+        AND NOT e.id IN $exclude
+        WITH n, e,
+             CASE WHEN n.line IS NOT NULL THEN 1 ELSE 0 END AS definition_match,
+             CASE WHEN e.type = 'decision' AND e.status = 'verified' AND EXISTS {{
+                 MATCH (e)-[:HAS_EVIDENCE]->(:Evidence {{workspace_id: $ws}})
+             }} THEN 1 ELSE 0 END AS verified_decision
+        RETURN n.id AS node_id, e.id AS id, definition_match, verified_decision
+        ORDER BY definition_match DESC, verified_decision DESC, e.id DESC, node_id ASC
+        LIMIT $limit
+        """,
+        params,
+    )
 
 
 def records(conn, project, ids):
     if not ids:
         return {}
-    markers = ",".join("?" for _ in ids)
-    rows = conn.execute(f"SELECT * FROM events WHERE id IN ({markers})", tuple(ids)).fetchall()
+    ws = conn.workspace_id
+    rows = conn.execute_read(
+        "MATCH (e:Event {workspace_id: $ws}) WHERE e.id IN $ids "
+        "RETURN e.id AS id, e.type AS type, e.timestamp AS timestamp, e.source AS source, "
+        "e.repo AS repo, e.commit_sha AS commit_sha, e.file AS file, e.symbol AS symbol, "
+        "e.payload AS payload, e.task_id AS task_id",
+        {"ws": ws, "ids": [int(i) for i in ids]},
+    )
     references = episodic._evidence_by_event(conn, rows, limit_per_event=MAX_EVIDENCE)
-    transcript_ids = {item["message_id"] for refs in references.values() for item in refs if item["type"] == "transcript"}
-    present = {row[0] for row in conn.execute(
-        "SELECT id FROM transcript_messages WHERE id IN (SELECT value FROM json_each(?))",
-        (json.dumps(sorted(transcript_ids)),),
-    )} if transcript_ids else set()
+    transcript_ids = sorted({item["message_id"] for refs in references.values() for item in refs if item["type"] == "transcript"})
+    present = {
+        int(row["id"])
+        for row in conn.execute_read(
+            "MATCH (m:TranscriptMessage {workspace_id: $ws}) WHERE m.id IN $tids RETURN m.id AS id",
+            {"ws": ws, "tids": transcript_ids},
+        )
+    } if transcript_ids else set()
     superseded = episodic.superseded_map(conn)
     git_keys = [
         (item["commit"], item["path"]) for refs in references.values() for item in refs
@@ -125,32 +161,57 @@ def get(conn, project, event_id):
 
 def export(conn, project):
     """Opt-in derived history. Each selected event has one metadata record."""
-    rows = conn.execute("""
-        WITH selected AS (
-            SELECT e.id FROM events e JOIN graph_nodes n ON n.kind='file' AND n.path=replace(e.file, char(92), '/')
-            WHERE e.source!='capture' OR json_extract(e.payload, '$.kind')='test_outcome'
+    ws = conn.workspace_id
+    rows = conn.execute_read(
+        """
+        CALL {
+            MATCH (e:Event {workspace_id: $ws}), (n:CodeNode {workspace_id: $ws, kind: 'file'})
+            WHERE e.file_norm = n.path AND (e.source <> 'capture' OR e.payload_kind = 'test_outcome')
+            RETURN e.id AS id
             UNION
-            SELECT l.event_id FROM event_evidence l JOIN graph_nodes n ON n.kind='file' AND n.path=l.git_path
-        ) SELECT id FROM selected ORDER BY id DESC LIMIT ?
-    """, (MAX_EXPORT_EVENTS,)).fetchall()
-    ids = [row["id"] for row in rows]
+            MATCH (e:Event {workspace_id: $ws})-[:HAS_EVIDENCE]->(ev:Evidence {workspace_id: $ws}),
+                  (n:CodeNode {workspace_id: $ws, kind: 'file'})
+            WHERE ev.git_path = n.path
+            RETURN e.id AS id
+        }
+        RETURN id ORDER BY id DESC LIMIT $limit
+        """,
+        {"ws": ws, "limit": MAX_EXPORT_EVENTS},
+    )
+    ids = [int(row["id"]) for row in rows]
     if not ids:
         return {}, {}
-    markers = ",".join("?" for _ in ids)
     nodes = defaultdict(list)
-    for row in conn.execute(f"""
-        WITH paths AS (
-            SELECT e.id, replace(e.file, char(92), '/') AS path FROM events e WHERE id IN ({markers})
-            UNION SELECT event_id, git_path FROM event_evidence WHERE git_path IS NOT NULL AND event_id IN ({markers})
+    link_rows = conn.execute_read(
+        """
+        CALL {
+            MATCH (e:Event {workspace_id: $ws})
+            WHERE e.id IN $ids AND e.file_norm IS NOT NULL
+            RETURN e AS event, e.file_norm AS path
+            UNION
+            MATCH (e:Event {workspace_id: $ws})-[:HAS_EVIDENCE]->(ev:Evidence {workspace_id: $ws})
+            WHERE e.id IN $ids AND ev.git_path IS NOT NULL
+            RETURN e AS event, ev.git_path AS path
+        }
+        WITH event AS e, path
+        MATCH (n:CodeNode {workspace_id: $ws, path: path})
+        WHERE n.kind IN ['file', 'module'] OR (
+            n.line IS NOT NULL AND e.file_norm = n.path AND (
+                n.qualified_name = e.symbol OR (
+                    n.name = e.symbol AND COUNT {
+                        MATCH (same:CodeNode {workspace_id: $ws})
+                        WHERE same.path = n.path AND same.name = n.name AND same.line IS NOT NULL
+                    } = 1
+                )
+            )
         )
-        SELECT DISTINCT n.id, p.id AS event_id FROM paths p JOIN graph_nodes n ON n.path=p.path
-        JOIN events e ON e.id=p.id
-        WHERE n.kind IN ('file','module') OR (n.line IS NOT NULL AND replace(e.file, char(92), '/')=n.path AND
-            (n.qualified_name=e.symbol OR (n.name=e.symbol AND (SELECT count(*) FROM graph_nodes same
-               WHERE same.path=n.path AND same.name=n.name AND same.line IS NOT NULL)=1)))
-        ORDER BY p.id DESC
-    """, (*ids, *ids)):
-        nodes[row["id"]].append(row["event_id"])
+        RETURN DISTINCT n.id AS id, e.id AS event_id
+        ORDER BY event_id DESC, id ASC
+        """,
+        {"ws": ws, "ids": ids},
+    )
+    for row in link_rows:
+        nodes[row["id"]].append(int(row["event_id"]))
     data = records(conn, project, ids)
     for item in data.values():
         item.pop("summary")
@@ -158,4 +219,7 @@ def export(conn, project):
 
 
 def available(conn):
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='graph_nodes'").fetchone() is not None
+    return bool(conn.execute_read(
+        "MATCH (n:CodeNode {workspace_id: $ws}) RETURN n.id AS id LIMIT 1",
+        {"ws": conn.workspace_id},
+    ))

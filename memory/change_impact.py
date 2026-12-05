@@ -22,17 +22,31 @@ def _is_test(path: str) -> bool:
     return False
 
 
+_NODE_PROJECTION = (
+    "n.id AS id, n.parent_id AS parent_id, n.kind AS kind, n.name AS name, "
+    "n.qualified_name AS qualified_name, n.path AS path, n.language AS language, "
+    "n.line AS line, n.byte_column AS byte_column, n.end_line AS end_line, n.end_byte_column AS end_byte_column"
+)
+_IMPACT_RELS = sorted(store.ALLOWED_STRUCTURAL_RELS - {"CONTAINS", "DEFINES"})
+
+
 def _targets(conn, selector: str) -> list[dict]:
-    rows = conn.execute(
-        "SELECT * FROM graph_nodes WHERE id=? OR (kind='file' AND path=?) LIMIT 2",
-        (selector, selector.replace("\\", "/")),
-    ).fetchall()
+    ws = conn.workspace_id
+    rows = conn.execute_read(
+        f"MATCH (n:CodeNode {{workspace_id: $ws}}) "
+        f"WHERE n.id = $sel OR (n.kind = 'file' AND n.path = $norm) "
+        f"RETURN {_NODE_PROJECTION} LIMIT 2",
+        {"ws": ws, "sel": selector, "norm": selector.replace("\\", "/")},
+    )
     if not rows:
-        rows = conn.execute(
-            "SELECT * FROM graph_nodes WHERE qualified_name=? OR name=? "
-            "ORDER BY qualified_name != ?, path, line, byte_column, id LIMIT 11",
-            (selector, selector, selector),
-        ).fetchall()
+        rows = conn.execute_read(
+            f"MATCH (n:CodeNode {{workspace_id: $ws}}) "
+            f"WHERE n.qualified_name = $sel OR n.name = $sel "
+            f"RETURN {_NODE_PROJECTION}, (n.qualified_name <> $sel) AS non_exact "
+            "ORDER BY non_exact ASC, n.path, n.line, n.byte_column, n.id LIMIT 11",
+            {"ws": ws, "sel": selector},
+        )
+        rows = [{k: v for k, v in row.items() if k != "non_exact"} for row in rows]
         if rows and rows[0]["qualified_name"] == selector:
             rows = [row for row in rows if row["qualified_name"] == selector]
     return [dict(row) for row in rows]
@@ -44,6 +58,7 @@ def query(conn, selector: str, depth: int = 2, limit: int = 10) -> dict:
     selector = selector.strip()
     if not selector or len(selector) > 1024:
         raise ValueError("impact target must be a node ID, name or repository-relative path (up to 1024 characters)")
+    ws = conn.workspace_id
     limit = store.clamp_limit(limit)
     stamp = store.get_structural_fingerprint(conn)
     result = {"index_generation": stamp["file_mtimes"] if stamp else None, "revision_kind": "working-tree",
@@ -54,10 +69,14 @@ def query(conn, selector: str, depth: int = 2, limit: int = 10) -> dict:
                 "truncated": len(matches) > 10}
     target = matches[0]
     if target["kind"] == "file":
-        seeds = [row[0] for row in conn.execute(
-            "SELECT id FROM graph_nodes WHERE path=? AND (kind='module' OR line IS NOT NULL) "
-            "ORDER BY kind != 'module', line, id LIMIT ?", (target["path"], MAX_SEEDS + 1),
-        )]
+        seed_rows = conn.execute_read(
+            "MATCH (n:CodeNode {workspace_id: $ws, path: $path}) "
+            "WHERE n.kind = 'module' OR n.line IS NOT NULL "
+            "RETURN n.id AS id, (n.kind <> 'module') AS non_mod "
+            "ORDER BY non_mod ASC, n.line, n.id LIMIT $limit",
+            {"ws": ws, "path": target["path"], "limit": MAX_SEEDS + 1},
+        )
+        seeds = [row["id"] for row in seed_rows]
         if not seeds:
             return {**result, "status": "not_indexed", "target": target}
     elif target["kind"] in entity_graph.CONTAINERS - {"package"}:
@@ -72,12 +91,15 @@ def query(conn, selector: str, depth: int = 2, limit: int = 10) -> dict:
     remaining = MAX_EDGES
     while frontier:
         node_id, chain = frontier.popleft()
-        rows = conn.execute(
-            "SELECT e.*, n.path AS source_path, n.qualified_name AS source_name FROM graph_edges e "
-            "JOIN graph_nodes n ON n.id=e.source_id WHERE e.target_id=? "
-            "AND e.kind IN ('CALLS', 'IMPORTS', 'RE_EXPORTS', 'REFERENCES', 'EXTENDS', 'IMPLEMENTS', 'DEPENDS_ON') "
-            "ORDER BY e.kind, e.path, e.line, e.byte_column, e.id LIMIT ?", (node_id, remaining + 1),
-        ).fetchall()
+        rows = conn.execute_read(
+            "MATCH (src:CodeNode {workspace_id: $ws})-[e]->(dst:CodeNode {uid: $dst_uid}) "
+            "WHERE type(e) IN $allowed "
+            "RETURN e.id AS id, src.id AS source_id, dst.id AS target_id, e.kind AS kind, "
+            "e.confidence AS confidence, e.path AS path, e.line AS line, e.byte_column AS byte_column, "
+            "e.label AS label, src.path AS source_path, src.qualified_name AS source_name "
+            "ORDER BY e.kind, e.path, e.line, e.byte_column, e.id LIMIT $limit",
+            {"ws": ws, "dst_uid": f"{ws}::{node_id}", "allowed": _IMPACT_RELS, "limit": remaining + 1},
+        )
         for row in rows[:remaining]:
             edge = dict(row)
             dependent = edge["source_id"]

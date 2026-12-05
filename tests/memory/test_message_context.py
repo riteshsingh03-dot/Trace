@@ -97,11 +97,23 @@ def _add_oc_session(ocdb: Path, session_id: str, directory: Path, age_ms: int,
         conn.close()
 
 
-def _trace_rows(db: Path, sql: str = "SELECT role, content FROM transcript_messages",
-                params: tuple = ()):
-    conn = sqlite3.connect(db)
+def _trace_rows(db: Path) -> list[tuple[str, str]]:
+    conn = store_mod.connect(db)
     try:
-        return conn.execute(sql, params).fetchall()
+        rows = conn.execute_read(
+            "MATCH (m:TranscriptMessage {workspace_id: $ws}) "
+            "RETURN m.role AS role, m.content AS content ORDER BY m.id ASC",
+            {"ws": conn.workspace_id},
+        )
+        return [(r["role"], r["content"]) for r in rows]
+    finally:
+        conn.close()
+
+
+def _trace_count(db: Path) -> int:
+    conn = store_mod.connect(db)
+    try:
+        return transcript_mod.count_messages(conn)
     finally:
         conn.close()
 
@@ -119,7 +131,7 @@ def test_resolver_picks_newest_fresh_session(tmp_path):
 
 
 def test_assembly_excludes_current_includes_prior(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -139,7 +151,7 @@ def test_assembly_excludes_current_includes_prior(tmp_path):
 # B. Prior-session inclusion ---------------------------------------------------
 
 def test_prior_session_included(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -157,7 +169,7 @@ def test_prior_session_included(tmp_path):
 # C. Ambiguity fails open -------------------------------------------------------
 
 def test_no_session_rows_fails_open(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -172,7 +184,7 @@ def test_no_session_rows_fails_open(tmp_path):
 
 
 def test_missing_opencode_db_fails_open(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     proj = tmp_path / "proj"
     proj.mkdir()
     res = mc_mod.resolve_current_session(tmp_path / "no-such.db", proj)
@@ -243,8 +255,8 @@ def test_resolver_ignores_other_directories(tmp_path):
 
 
 def test_assembly_project_isolation(tmp_path):
-    db_a = _init_trace_db(tmp_path / "a.db")
-    db_b = _init_trace_db(tmp_path / "b.db")
+    db_a = _init_trace_db(tmp_path / "a-store.json")
+    db_b = _init_trace_db(tmp_path / "b-store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj_a = tmp_path / "pa"
     proj_b = tmp_path / "pb"
@@ -289,7 +301,7 @@ def test_plugin_registers_guarded_user_channel(tmp_path):
 
 
 def test_repeated_assembly_is_identical(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -309,7 +321,7 @@ def test_repeated_assembly_is_identical(tmp_path):
 # F. Empty retrieval --------------------------------------------------------------
 
 def test_empty_trace_db_injects_nothing(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -324,7 +336,7 @@ def test_empty_trace_db_injects_nothing(tmp_path):
 # G. Bounds ------------------------------------------------------------------------
 
 def test_message_path_bounds_are_deterministic(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -347,19 +359,32 @@ def test_message_path_bounds_are_deterministic(tmp_path):
 # H. Malformed rows -----------------------------------------------------------------
 
 def test_malformed_rows_skipped_on_message_path(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
     _add_message(trace_db, "ses-ok", "user", "VALIDMARKER good content")
     conn = store_mod.connect(trace_db)
     try:
-        conn.execute(
-            "INSERT INTO transcript_messages (session_id, role, content, timestamp, metadata)"
-            " VALUES (?, ?, ?, ?, ?)",
-            ("ses-ok", "alien", "weird role row", "2026-01-01T00:00:00", "{}"),
+        msg_id = conn.next_id("message")
+        ws = conn.workspace_id
+        conn.execute_write(
+            "CREATE (m:TranscriptMessage {"
+            "uid: $uid, workspace_id: $ws, id: $id, session_id: $session_id, role: $role, "
+            "content: $content, timestamp: $timestamp, metadata: $metadata, "
+            "part_type: '', incomplete: false, aliases: '', word_splits: '', "
+            "source_id: null, ws_source_id: null})",
+            {
+                "uid": f"{ws}::{msg_id}",
+                "ws": ws,
+                "id": msg_id,
+                "session_id": "ses-ok",
+                "role": "alien",
+                "content": "weird role row",
+                "timestamp": "2026-01-01T00:00:00",
+                "metadata": "{}",
+            },
         )
-        conn.commit()
     finally:
         conn.close()
     _add_oc_session(ocdb, "ses-ok", proj, age_ms=3_600_000)
@@ -374,7 +399,7 @@ def test_malformed_rows_skipped_on_message_path(tmp_path):
 # I. Secret redaction ------------------------------------------------------------------
 
 def test_secrets_redacted_on_message_path(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -418,7 +443,7 @@ def _make_monitor(tmp_path, name="proj"):
     from memory.opencode_transparent import OpenCodeDatabaseMonitor
     ocdb = tmp_path / f"{name}-oc.db"
     ocdb.touch()
-    trace_db = _init_trace_db(tmp_path / f"{name}-trace.db")
+    trace_db = _init_trace_db(tmp_path / f"{name}-trace.json")
     monitor = OpenCodeDatabaseMonitor(
         opencode_db_path=ocdb,
         trace_db_path=trace_db,
@@ -435,7 +460,7 @@ def _make_service(tmp_path, name="svc"):
     project.mkdir(exist_ok=True)
     ocdb = tmp_path / f"{name}-oc.db"
     ocdb.touch()
-    trace_db = _init_trace_db(tmp_path / f"{name}-trace.db")
+    trace_db = _init_trace_db(tmp_path / f"{name}-trace.json")
     service = OpenCodeCaptureService(
         project_path=project,
         opencode_db_path=ocdb,
@@ -453,7 +478,7 @@ def test_monitor_drops_synthetic_message_rows(tmp_path):
         "session_id": "ses-1",
         "data": json.dumps({"role": "user", "content": synthetic_mod.SYNTHETIC_TITLE + "\nbody"}),
     })
-    assert _trace_rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0] == 0
+    assert _trace_count(trace_db) == 0
     monitor._process_message({
         "id": "msg-real",
         "session_id": "ses-1",
@@ -472,7 +497,7 @@ def test_monitor_drops_synthetic_text_parts(tmp_path):
         "data": json.dumps({"type": "text", "synthetic": True,
                              "text": synthetic_mod.SYNTHETIC_TITLE + "\nbody"}),
     })
-    assert _trace_rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0] == 0
+    assert _trace_count(trace_db) == 0
     # A synthetic-flagged part with ordinary content still flows (no behavior change).
     monitor._process_part({
         "id": "part-task",
@@ -497,18 +522,18 @@ def test_service_drops_synthetic_content(tmp_path):
         "session_id": "ses-1",
         "data": json.dumps({"type": "text", "text": synthetic_mod.SYNTHETIC_TITLE + "\nbody"}),
     })
-    assert _trace_rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0] == 0
+    assert _trace_count(trace_db) == 0
     service._process_part({
         "id": "part-real",
         "message_id": "msg-1",
         "session_id": "ses-1",
         "data": json.dumps({"type": "text", "text": "ordinary assistant reply"}),
     })
-    assert _trace_rows(trace_db, "SELECT COUNT(*) FROM transcript_messages")[0][0] == 1
+    assert _trace_count(trace_db) == 1
 
 
 def test_retrieval_skips_planted_synthetic_rows(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -537,7 +562,7 @@ def test_retrieval_skips_planted_synthetic_rows(tmp_path):
 # L/M. Continuity without echo ---------------------------------------------------------------
 
 def test_two_session_continuity(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
@@ -552,7 +577,7 @@ def test_two_session_continuity(tmp_path):
 
 
 def test_three_session_continuity_without_echo(tmp_path):
-    trace_db = _init_trace_db(tmp_path / "memory.db")
+    trace_db = _init_trace_db(tmp_path / "store.json")
     ocdb = _make_ocdb(tmp_path / "oc.db")
     proj = tmp_path / "proj"
     proj.mkdir()
